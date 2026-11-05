@@ -111,7 +111,7 @@ class MainWindow(Gtk.Window):
         bar.get_style_context().add_class("titlebar")
 
         # Brand / App Title
-        logo = Gtk.Label(label="■ MonoFLAC")
+        logo = Gtk.Label(label="MonoFLAC")
         logo.get_style_context().add_class("bitperfect-badge")
         bar.pack_start(logo, False, False, 0)
 
@@ -212,21 +212,22 @@ class MainWindow(Gtk.Window):
         self.btn_next.connect("clicked", lambda b: self.play_next())
         ctrl_row.pack_start(self.btn_next, False, False, 0)
 
-        # Repeat Button
-        self.btn_repeat = Gtk.Button(label="🔁 ALL")
+        # Repeat Button - Strictly Text / No Emoji
+        self.btn_repeat = Gtk.Button(label="RPT: ALL")
         self.btn_repeat.set_tooltip_text("Loop Mode (ALL / ONE / OFF)")
         self.btn_repeat.connect("clicked", self._on_toggle_repeat)
         ctrl_row.pack_start(self.btn_repeat, False, False, 0)
 
-        # Shuffle Button
-        self.btn_shuffle = Gtk.Button(label="🔀 OFF")
-        self.btn_shuffle.set_tooltip_text("Shuffle Mode")
+        # Shuffle Button - Strictly Text / No Emoji
+        self.btn_shuffle = Gtk.Button(label="SHUF: OFF")
+        self.btn_shuffle.set_tooltip_text("Shuffle Mode (ON / OFF)")
         self.btn_shuffle.connect("clicked", self._on_toggle_shuffle)
         ctrl_row.pack_start(self.btn_shuffle, False, False, 0)
 
-        # Volume slider
-        lbl_vol = Gtk.Label(label="🔊")
-        ctrl_row.pack_start(lbl_vol, False, False, 0)
+        # Volume - Strictly Text / No Emoji
+        self.lbl_vol = Gtk.Label(label="VOL")
+        self.lbl_vol.get_style_context().add_class("dim-label")
+        ctrl_row.pack_start(self.lbl_vol, False, False, 0)
 
         self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
         self.vol_scale.set_value(1.0)
@@ -512,11 +513,11 @@ class MainWindow(Gtk.Window):
         modes = ["ALL", "ONE", "OFF"]
         idx = (modes.index(self.loop_mode) + 1) % len(modes)
         self.loop_mode = modes[idx]
-        btn.set_label(f"🔁 {self.loop_mode}")
+        btn.set_label(f"RPT: {self.loop_mode}")
 
     def _on_toggle_shuffle(self, btn: Gtk.Button) -> None:
         self.shuffle_mode = not self.shuffle_mode
-        btn.set_label("🔀 ON" if self.shuffle_mode else "🔀 OFF")
+        btn.set_label("SHUF: ON" if self.shuffle_mode else "SHUF: OFF")
 
     def _on_window_key_press(self, widget, event: Gdk.EventKey) -> bool:
         if event.keyval == Gdk.KEY_space:

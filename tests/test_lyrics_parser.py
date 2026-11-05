@@ -50,5 +50,18 @@ class TestLyricsParser(unittest.TestCase):
         self.assertAlmostEqual(lines[0].time_sec, 105 * 60 + 20.5)
         self.assertEqual(lines[0].text, "Symphony Movement 3")
 
+    def test_parse_enhanced_lrc_karaoke_tags(self):
+        lrc = (
+            "[00:47.841]<00:47.841>\n"
+            "[00:54.041]v1:<00:54.041>突<00:54.318><00:54.495>風一吹<00:55.068><00:55.10>き<00:55.399><00:55.399>、<00:55.502><00:55.502>晴れ <00:55.857>\n"
+            "[00:55.864]v1:<00:55.864>私は道の<00:56.629><00:56.629>上<00:57.366>\n"
+            "[00:57.902]v1:<00:57.902>とう<00:58.174><00:58.423>とう<00:58.639><00:58.639>と<00:58.739><00:58.779>闊<00:58.907><00:58.907>歩 <00:59.291>\n"
+        )
+        lines = parse_lrc(lrc)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0].text, "突風一吹き、晴れ")
+        self.assertEqual(lines[1].text, "私は道の上")
+        self.assertEqual(lines[2].text, "とうとうと闊歩")
+
 if __name__ == "__main__":
     unittest.main()

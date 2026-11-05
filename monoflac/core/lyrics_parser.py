@@ -8,13 +8,31 @@ class LyricLine:
     time_sec: float
     text: str
 
-_TIMESTAMP_REGEX = re.compile(r'\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]')
+_SQUARE_TIMESTAMP_REGEX = re.compile(r'\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]')
+_ANGLE_TIMESTAMP_REGEX = re.compile(r'<(\d+):(\d{2})(?:[.:](\d{1,3}))?>')
+
+def clean_lyric_text(text: str) -> str:
+    """
+    Cleans raw lyric text by stripping:
+    1. Syllable/word timing tags inside angle brackets: <00:54.041>
+    2. Voice or singer prefix tags: v1:, v2:, V1: etc.
+    3. Any stray bracketed timestamps.
+    """
+    if not text:
+        return ""
+    # Strip voice tags like v1:, v2:, V1: at start
+    text = re.sub(r'^[vV]\d+:\s*', '', text)
+    # Strip syllable/word timestamps <...>
+    text = re.sub(r'<[^>]*>', '', text)
+    # Strip any remaining bracketed timestamps
+    text = re.sub(r'\[\d+:\d{2}(?:[.:]\d+)?\]', '', text)
+    return text.strip()
 
 def parse_lrc(content: str) -> List[LyricLine]:
     """
-    Parses LRC content and returns a chronologically sorted list of LyricLine objects.
-    Supports single or multiple timestamps per line: [00:10.50][00:20.50]Repeated lyric
-    Supports any duration (including tracks > 99 minutes).
+    Parses LRC content (standard or Enhanced/Karaoke LRC) and returns
+    a chronologically sorted list of LyricLine objects with clean, human-readable text.
+    Filters out empty timing markers and syllable artifacts.
     """
     if not content:
         return []
@@ -26,14 +44,25 @@ def parse_lrc(content: str) -> List[LyricLine]:
         if not line:
             continue
 
-        # Find all timestamp matches in this line
-        matches = list(_TIMESTAMP_REGEX.finditer(line))
+        # Find timestamp matches (first check square brackets, then angle brackets if none)
+        matches = list(_SQUARE_TIMESTAMP_REGEX.finditer(line))
+        used_angle = False
+        if not matches:
+            # Check if line begins with an angle bracket timestamp (e.g. <00:12.34>)
+            matches = list(_ANGLE_TIMESTAMP_REGEX.finditer(line))
+            used_angle = True
+
         if not matches:
             continue
 
-        # The text is everything after the last timestamp
+        # The text is everything after the last line timestamp
         last_match = matches[-1]
-        text = line[last_match.end():].strip()
+        raw_text = line[last_match.end():].strip()
+        cleaned_text = clean_lyric_text(raw_text)
+
+        # Skip lines that contain no actual lyric text (e.g. empty intro/break timestamps like <00:47.841>)
+        if not cleaned_text:
+            continue
 
         for match in matches:
             minutes = int(match.group(1))
@@ -51,7 +80,7 @@ def parse_lrc(content: str) -> List[LyricLine]:
                 frac = 0.0
 
             total_sec = minutes * 60.0 + seconds + frac
-            lines.append(LyricLine(time_sec=total_sec, text=text))
+            lines.append(LyricLine(time_sec=total_sec, text=cleaned_text))
 
     # Sort lines chronologically
     lines.sort(key=lambda item: item.time_sec)
@@ -93,7 +122,6 @@ def load_lyrics_for_file(audio_path: str) -> List[LyricLine]:
         except Exception:
             pass
 
-    # Try reading embedded metadata if mutagen is available
     try:
         from mutagen.flac import FLAC
         audio = FLAC(audio_path)
