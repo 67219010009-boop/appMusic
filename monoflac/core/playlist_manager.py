@@ -59,7 +59,6 @@ def parse_uri_list(uri_data: str) -> List[str]:
             continue
         if line.startswith("file://"):
             line = line[7:]
-            # On linux file:///path becomes /path
             if line.startswith("localhost/"):
                 line = line[9:]
         path = urllib.parse.unquote(line)
@@ -109,7 +108,6 @@ def extract_track_info(file_path: str) -> TrackInfo:
         if audio.get("album"):
             album = audio["album"][0]
     except Exception:
-        # Fallback to generic mutagen if not pure FLAC or on error
         try:
             import mutagen
             gen_audio = mutagen.File(file_path)
@@ -169,9 +167,26 @@ class PlaylistManager:
         if config_path:
             self.config_path = config_path
         else:
-            config_dir = os.path.expanduser("~/.config/monoflac")
-            os.makedirs(config_dir, exist_ok=True)
-            self.config_path = os.path.join(config_dir, "playlists.json")
+            candidate_dirs = [
+                os.path.expanduser("~/.config/monoflac"),
+                os.path.join(os.getcwd(), ".monoflac_data"),
+                "/tmp/monoflac",
+            ]
+            chosen_dir = None
+            for d in candidate_dirs:
+                try:
+                    os.makedirs(d, exist_ok=True)
+                    test_file = os.path.join(d, ".write_test")
+                    with open(test_file, "w") as f:
+                        f.write("ok")
+                    os.remove(test_file)
+                    chosen_dir = d
+                    break
+                except OSError:
+                    continue
+            if not chosen_dir:
+                chosen_dir = "/tmp"
+            self.config_path = os.path.join(chosen_dir, "playlists.json")
 
         self.playlists: Dict[str, List[TrackInfo]] = {}
         self.active_playlist_name: str = "Default"
