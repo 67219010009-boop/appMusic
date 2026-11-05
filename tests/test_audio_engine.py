@@ -25,5 +25,13 @@ class TestAudioEngine(unittest.TestCase):
         self.assertEqual(engine.output_mode, "alsa")
         self.assertEqual(engine.alsa_device, "default")
 
+    def test_get_audio_format_interface(self):
+        engine = AudioEngine(output_mode="auto")
+        fmt = engine.get_audio_format()
+        self.assertIsInstance(fmt, dict)
+        self.assertIn("sample_rate", fmt)
+        self.assertIn("channels", fmt)
+        self.assertIn("bit_depth", fmt)
+
 if __name__ == "__main__":
     unittest.main()

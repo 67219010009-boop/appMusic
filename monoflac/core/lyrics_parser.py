@@ -8,12 +8,13 @@ class LyricLine:
     time_sec: float
     text: str
 
-_TIMESTAMP_REGEX = re.compile(r'\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]')
+_TIMESTAMP_REGEX = re.compile(r'\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]')
 
 def parse_lrc(content: str) -> List[LyricLine]:
     """
     Parses LRC content and returns a chronologically sorted list of LyricLine objects.
     Supports single or multiple timestamps per line: [00:10.50][00:20.50]Repeated lyric
+    Supports any duration (including tracks > 99 minutes).
     """
     if not content:
         return []
@@ -64,7 +65,6 @@ def find_active_lyric_index(lyrics: List[LyricLine], position_sec: float) -> int
     if not lyrics:
         return -1
 
-    # Linear or binary search; list is sorted and typically small (<200 lines)
     active_idx = -1
     for idx, item in enumerate(lyrics):
         if position_sec >= item.time_sec:

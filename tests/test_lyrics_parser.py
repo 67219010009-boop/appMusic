@@ -43,5 +43,12 @@ class TestLyricsParser(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertEqual(lines[0].text, "First line")
 
+    def test_parse_lrc_long_minutes(self):
+        lrc = "[105:20.50]Symphony Movement 3"
+        lines = parse_lrc(lrc)
+        self.assertEqual(len(lines), 1)
+        self.assertAlmostEqual(lines[0].time_sec, 105 * 60 + 20.5)
+        self.assertEqual(lines[0].text, "Symphony Movement 3")
+
 if __name__ == "__main__":
     unittest.main()

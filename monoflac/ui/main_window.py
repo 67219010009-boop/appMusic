@@ -33,6 +33,7 @@ class MainWindow(Gtk.Window):
         # Core Components
         self.audio_engine = AudioEngine(output_mode="alsa", alsa_device="default")
         self.playlist_manager = PlaylistManager()
+        self.playing_playlist_name: str = self.playlist_manager.get_active_playlist_name()
         self.current_track_index: int = -1
         self.is_seeking: bool = False
         self.loop_mode: str = "ALL"  # "OFF", "ALL", "ONE"
@@ -249,8 +250,10 @@ class MainWindow(Gtk.Window):
     def _load_active_playlist_tracks(self) -> None:
         tracks = self.playlist_manager.get_tracks()
         self.playlist_view.set_tracks(tracks)
-        if 0 <= self.current_track_index < len(tracks):
-            self.playlist_view.set_active_track_index(self.current_track_index)
+        # Only highlight if viewing currently playing playlist
+        if self.playlist_manager.get_active_playlist_name() == self.playing_playlist_name:
+            if 0 <= self.current_track_index < len(tracks):
+                self.playlist_view.set_active_track_index(self.current_track_index)
 
     def _on_playlist_combo_changed(self, combo: Gtk.ComboBoxText) -> None:
         name = combo.get_active_text()
@@ -292,6 +295,10 @@ class MainWindow(Gtk.Window):
         names = self.playlist_manager.get_playlist_names()
         if len(names) <= 1:
             return  # Keep at least one playlist
+
+        if current == self.playing_playlist_name:
+            self.stop_playback()
+            self.current_track_index = -1
 
         self.playlist_manager.remove_playlist(current)
         self._refresh_playlist_combo()
@@ -342,38 +349,49 @@ class MainWindow(Gtk.Window):
             self.btn_audio_mode.get_style_context().add_class("bitperfect-badge")
 
     def _on_track_activated(self, index: int) -> None:
-        self.play_track_at_index(index)
+        active_pl = self.playlist_manager.get_active_playlist_name()
+        self.play_track_at_index(index, playlist_name=active_pl)
 
     def _on_files_dropped(self, paths: List[str]) -> None:
         active_pl = self.playlist_manager.get_active_playlist_name()
         count = self.playlist_manager.add_paths_to_playlist(active_pl, paths)
         if count > 0:
             self._load_active_playlist_tracks()
-            # If nothing was playing, play first added track
             if not self.audio_engine.is_playing and self.current_track_index == -1:
                 tracks = self.playlist_manager.get_tracks()
                 if tracks:
-                    self.play_track_at_index(0)
+                    self.play_track_at_index(0, playlist_name=active_pl)
 
     def _on_remove_track(self, index: int) -> None:
         active_pl = self.playlist_manager.get_active_playlist_name()
+        if active_pl == self.playing_playlist_name:
+            if index < self.current_track_index:
+                self.current_track_index -= 1
+            elif index == self.current_track_index:
+                self.stop_playback()
+                self.current_track_index = -1
+
         self.playlist_manager.remove_track(active_pl, index)
         self._load_active_playlist_tracks()
         self.playlist_manager.save()
 
-    def play_track_at_index(self, index: int) -> None:
-        tracks = self.playlist_manager.get_tracks()
+    def play_track_at_index(self, index: int, playlist_name: Optional[str] = None) -> bool:
+        target_pl = playlist_name or self.playing_playlist_name
+        tracks = self.playlist_manager.get_tracks(target_pl)
         if not (0 <= index < len(tracks)):
-            return
+            return False
 
         track = tracks[index]
+        self.playing_playlist_name = target_pl
         self.current_track_index = index
-        self.playlist_view.set_active_track_index(index)
+
+        if self.playlist_manager.get_active_playlist_name() == self.playing_playlist_name:
+            self.playlist_view.set_active_track_index(index)
 
         # Load file in audio engine
         if not self.audio_engine.load(track.path):
             self.lbl_now_playing.set_text(f"Error loading: {os.path.basename(track.path)}")
-            return
+            return False
 
         # Load lyrics
         lyrics = load_lyrics_for_file(track.path)
@@ -388,6 +406,7 @@ class MainWindow(Gtk.Window):
 
         self.audio_engine.play()
         self.btn_play_pause.set_label("⏸")
+        return True
 
     def toggle_play_pause(self) -> None:
         if self.audio_engine.is_playing:
@@ -397,11 +416,10 @@ class MainWindow(Gtk.Window):
             self.audio_engine.play()
             self.btn_play_pause.set_label("⏸")
         else:
-            # Start from current or first track
-            tracks = self.playlist_manager.get_tracks()
+            tracks = self.playlist_manager.get_tracks(self.playing_playlist_name)
             if tracks:
                 target_idx = max(0, self.current_track_index)
-                self.play_track_at_index(target_idx)
+                self.play_track_at_index(target_idx, playlist_name=self.playing_playlist_name)
 
     def stop_playback(self) -> None:
         self.audio_engine.stop()
@@ -411,36 +429,49 @@ class MainWindow(Gtk.Window):
         self.lyrics_view.set_active_time(0.0)
 
     def play_next(self) -> None:
-        tracks = self.playlist_manager.get_tracks()
+        tracks = self.playlist_manager.get_tracks(self.playing_playlist_name)
         if not tracks:
             return
 
-        if self.shuffle_mode and len(tracks) > 1:
-            next_idx = random.choice([i for i in range(len(tracks)) if i != self.current_track_index])
-        else:
-            next_idx = self.current_track_index + 1
-            if next_idx >= len(tracks):
-                if self.loop_mode == "ALL":
-                    next_idx = 0
-                else:
-                    self.stop_playback()
-                    return
+        attempts = 0
+        total_tracks = len(tracks)
 
-        self.play_track_at_index(next_idx)
+        while attempts < total_tracks:
+            if self.shuffle_mode and total_tracks > 1:
+                next_idx = random.choice([i for i in range(total_tracks) if i != self.current_track_index])
+            else:
+                next_idx = self.current_track_index + 1
+                if next_idx >= total_tracks:
+                    if self.loop_mode == "ALL":
+                        next_idx = 0
+                    else:
+                        self.stop_playback()
+                        return
+
+            if self.play_track_at_index(next_idx, playlist_name=self.playing_playlist_name):
+                return
+            else:
+                # File was missing/corrupted, advance to next
+                self.current_track_index = next_idx
+                attempts += 1
+
+        self.stop_playback()
 
     def play_previous(self) -> None:
-        tracks = self.playlist_manager.get_tracks()
+        tracks = self.playlist_manager.get_tracks(self.playing_playlist_name)
         if not tracks:
             return
 
         if self.audio_engine.get_position() > 3.0:
-            # If past 3 seconds, restart current track
             self.audio_engine.seek(0.0)
+            self.seek_scale.set_value(0.0)
+            self.lbl_elapsed.set_text("00:00")
+            self.lyrics_view.set_active_time(0.0)
         else:
             prev_idx = self.current_track_index - 1
             if prev_idx < 0:
                 prev_idx = len(tracks) - 1
-            self.play_track_at_index(prev_idx)
+            self.play_track_at_index(prev_idx, playlist_name=self.playing_playlist_name)
 
     def _on_audio_eos(self) -> None:
         if self.loop_mode == "ONE":
@@ -495,10 +526,16 @@ class MainWindow(Gtk.Window):
         elif event.keyval == Gdk.KEY_Left:
             new_pos = max(0.0, self.audio_engine.get_position() - 5.0)
             self.audio_engine.seek(new_pos)
+            self.seek_scale.set_value(new_pos)
+            self.lbl_elapsed.set_text(format_seconds(new_pos))
+            self.lyrics_view.set_active_time(new_pos)
             return True
         elif event.keyval == Gdk.KEY_Right:
             new_pos = self.audio_engine.get_position() + 5.0
             self.audio_engine.seek(new_pos)
+            self.seek_scale.set_value(new_pos)
+            self.lbl_elapsed.set_text(format_seconds(new_pos))
+            self.lyrics_view.set_active_time(new_pos)
             return True
         elif event.keyval == Gdk.KEY_Up:
             self.vol_scale.set_value(min(1.0, self.vol_scale.get_value() + 0.05))
@@ -509,5 +546,5 @@ class MainWindow(Gtk.Window):
         return False
 
     def _on_window_destroy(self, widget) -> None:
-        self.audio_engine.stop()
+        self.audio_engine.release_device()
         self.playlist_manager.save()

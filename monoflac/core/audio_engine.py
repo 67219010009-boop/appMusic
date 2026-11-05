@@ -40,7 +40,6 @@ class AudioEngine:
             if sink is not None:
                 if self.alsa_device:
                     sink.set_property("device", self.alsa_device)
-                # Bit-perfect hint: avoid audio clock skew slave resample if possible
                 if hasattr(sink.props, "slave_method"):
                     sink.set_property("slave-method", 2)  # GST_AUDIO_BASE_SINK_SLAVE_NONE
                 return sink
@@ -61,7 +60,6 @@ class AudioEngine:
         if self._pipeline is None:
             raise RuntimeError("Failed to create GStreamer playbin element")
 
-        # Disable video and subtitles to maximize efficiency
         GST_PLAY_FLAG_AUDIO = 0x02
         self._pipeline.set_property("flags", GST_PLAY_FLAG_AUDIO)
 
@@ -85,7 +83,6 @@ class AudioEngine:
     def _on_bus_error(self, bus, msg) -> None:
         err, debug = msg.parse_error()
         self.stop()
-        # If ALSA hardware sink failed, attempt auto fallback
         if self.output_mode == "alsa":
             self.set_output_mode("auto")
 
@@ -130,7 +127,6 @@ class AudioEngine:
         abs_path = os.path.abspath(file_path)
         uri = Gst.filename_to_uri(abs_path)
         self._pipeline.set_property("uri", uri)
-        # Pre-roll into PAUSED to prepare audio stream and fetch duration
         self._pipeline.set_state(Gst.State.PAUSED)
         return True
 
@@ -149,6 +145,13 @@ class AudioEngine:
     def stop(self) -> None:
         if self._pipeline:
             self._pipeline.set_state(Gst.State.READY)
+            self._is_playing = False
+            self._is_paused = False
+
+    def release_device(self) -> None:
+        """Transitions pipeline to NULL state, fully releasing ALSA sound card locks."""
+        if self._pipeline:
+            self._pipeline.set_state(Gst.State.NULL)
             self._is_playing = False
             self._is_paused = False
 
@@ -185,6 +188,26 @@ class AudioEngine:
 
     def get_volume(self) -> float:
         return self._volume
+
+    def get_audio_format(self) -> Dict[str, Any]:
+        """
+        Inspects the audio stream format (sample rate, channels, bit depth)
+        from stream tags or underlying sink/decoder caps.
+        """
+        result = {"sample_rate": 0, "channels": 2, "bit_depth": 16}
+        if not self._current_file:
+            return result
+
+        try:
+            from mutagen.flac import FLAC
+            audio = FLAC(self._current_file)
+            if audio.info:
+                result["sample_rate"] = int(audio.info.sample_rate)
+                result["channels"] = int(audio.info.channels)
+                result["bit_depth"] = int(audio.info.bits_per_sample)
+        except Exception:
+            pass
+        return result
 
     @property
     def is_playing(self) -> bool:

@@ -1,6 +1,7 @@
 import unittest
 import tempfile
 import os
+from unittest.mock import patch, MagicMock
 from monoflac.core.playlist_manager import (
     PlaylistManager,
     TrackInfo,
@@ -34,6 +35,38 @@ class TestPlaylistManager(unittest.TestCase):
         self.assertEqual(info.duration, 0.0)
         self.assertEqual(info.sample_rate, 0)
         self.assertEqual(info.bit_depth, 0)
+
+    def test_flac_metadata_extraction(self):
+        # Create a dummy file and test extraction with mutagen FLAC mock
+        dummy_flac = os.path.join(self.temp_dir.name, "hires_track.flac")
+        with open(dummy_flac, "wb") as f:
+            f.write(b"fLaCdummy")
+
+        mock_flac = MagicMock()
+        mock_flac.info.length = 245.5
+        mock_flac.info.sample_rate = 96000
+        mock_flac.info.bits_per_sample = 24
+        mock_flac.info.channels = 2
+        mock_flac.get.side_effect = lambda k: {
+            "title": ["Masterpiece"],
+            "artist": ["Audiophile Artist"],
+            "album": ["Hi-Res Sessions"]
+        }.get(k)
+        mock_flac.__getitem__.side_effect = lambda k: {
+            "title": ["Masterpiece"],
+            "artist": ["Audiophile Artist"],
+            "album": ["Hi-Res Sessions"]
+        }[k]
+
+        with patch("mutagen.flac.FLAC", return_value=mock_flac):
+            info = extract_track_info(dummy_flac)
+            self.assertEqual(info.title, "Masterpiece")
+            self.assertEqual(info.artist, "Audiophile Artist")
+            self.assertEqual(info.sample_rate, 96000)
+            self.assertEqual(info.bit_depth, 24)
+            self.assertTrue(info.is_hi_res)
+            self.assertIn("[HI-RES]", info.format_badge())
+            self.assertIn("24-bit / 96.0 kHz", info.format_badge())
 
     def test_save_and_load_persistence(self):
         self.manager.create_playlist("Jazz")
