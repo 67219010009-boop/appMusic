@@ -1,0 +1,47 @@
+import unittest
+import tempfile
+import os
+from monoflac.core.lyrics_parser import LyricLine, parse_lrc, find_active_lyric_index, load_lyrics_for_file
+
+class TestLyricsParser(unittest.TestCase):
+    def test_parse_valid_lrc(self):
+        lrc = "[00:12.50]Hello world\n[01:05.00]Second line\n[01:30.250]Third line"
+        lines = parse_lrc(lrc)
+        self.assertEqual(len(lines), 3)
+        self.assertAlmostEqual(lines[0].time_sec, 12.5)
+        self.assertEqual(lines[0].text, "Hello world")
+        self.assertAlmostEqual(lines[1].time_sec, 65.0)
+        self.assertAlmostEqual(lines[2].time_sec, 90.25)
+
+    def test_parse_malformed_lrc(self):
+        lrc = "Not a lyric\n[ti:Test Title]\n[invalid:time]Broken\n[00:05.10]Valid line"
+        lines = parse_lrc(lrc)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].text, "Valid line")
+
+    def test_lyrics_sync_index_lookup(self):
+        lines = [
+            LyricLine(time_sec=10.0, text="Line 1"),
+            LyricLine(time_sec=20.0, text="Line 2"),
+            LyricLine(time_sec=30.0, text="Line 3"),
+        ]
+        self.assertEqual(find_active_lyric_index(lines, 5.0), -1)
+        self.assertEqual(find_active_lyric_index(lines, 10.0), 0)
+        self.assertEqual(find_active_lyric_index(lines, 15.0), 0)
+        self.assertEqual(find_active_lyric_index(lines, 25.5), 1)
+        self.assertEqual(find_active_lyric_index(lines, 40.0), 2)
+
+    def test_load_lyrics_from_disk(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio_path = os.path.join(tmpdir, "song.flac")
+            lrc_path = os.path.join(tmpdir, "song.lrc")
+            with open(audio_path, "wb") as f:
+                f.write(b"dummy")
+            with open(lrc_path, "w", encoding="utf-8") as f:
+                f.write("[00:01.00]First line\n[00:03.50]Second line\n")
+            lines = load_lyrics_for_file(audio_path)
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[0].text, "First line")
+
+if __name__ == "__main__":
+    unittest.main()
