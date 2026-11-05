@@ -294,7 +294,7 @@ class MainWindow(Gtk.Window):
         current = self.playlist_manager.get_active_playlist_name()
         names = self.playlist_manager.get_playlist_names()
         if len(names) <= 1:
-            return  # Keep at least one playlist
+            return
 
         if current == self.playing_playlist_name:
             self.stop_playback()
@@ -376,7 +376,7 @@ class MainWindow(Gtk.Window):
         self.playlist_manager.save()
 
     def play_track_at_index(self, index: int, playlist_name: Optional[str] = None) -> bool:
-        target_pl = playlist_name or self.playing_playlist_name
+        target_pl = playlist_name if playlist_name is not None else self.playlist_manager.get_active_playlist_name()
         tracks = self.playlist_manager.get_tracks(target_pl)
         if not (0 <= index < len(tracks)):
             return False
@@ -451,7 +451,6 @@ class MainWindow(Gtk.Window):
             if self.play_track_at_index(next_idx, playlist_name=self.playing_playlist_name):
                 return
             else:
-                # File was missing/corrupted, advance to next
                 self.current_track_index = next_idx
                 attempts += 1
 
