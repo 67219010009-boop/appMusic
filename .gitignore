@@ -4,3 +4,7 @@ __pycache__/
 dist/
 *.AppImage
 .monoflac_data/
+0.zip
+0/
+.gradle/
+build/

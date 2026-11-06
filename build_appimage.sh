@@ -15,6 +15,11 @@ mkdir -p "${APP_DIR}/usr/share/applications"
 # Copy code
 cp -r "${PROJECT_ROOT}/monoflac" "${APP_DIR}/usr/share/monoflac/"
 
+# Bundle mutagen if available so external machines don't need pip install mutagen
+if [ -d "/usr/lib/python3/dist-packages/mutagen" ]; then
+    cp -r "/usr/lib/python3/dist-packages/mutagen" "${APP_DIR}/usr/share/monoflac/"
+fi
+
 # Copy desktop and icon
 cp "${PROJECT_ROOT}/monoflac.desktop" "${APP_DIR}/"
 cp "${PROJECT_ROOT}/monoflac.desktop" "${APP_DIR}/usr/share/applications/"
@@ -43,27 +48,35 @@ chmod +x "${APP_DIR}/usr/bin/monoflac"
 echo "AppDir successfully assembled at: ${APP_DIR}"
 echo "You can launch the portable app anytime with: ${APP_DIR}/AppRun"
 
-# Attempt to build AppImage if appimagetool is present
-if which appimagetool >/dev/null 2>&1; then
-    echo "Creating standalone AppImage with appimagetool..."
-    ARCH=x86_64 appimagetool "${APP_DIR}" "${OUTPUT_APPIMAGE}"
-    echo "Created: ${OUTPUT_APPIMAGE}"
-else
-    # Create a self-contained portable executable script
-    echo "Creating self-extracting portable bundle: ${OUTPUT_APPIMAGE}"
-    cat << 'EOF' > "${OUTPUT_APPIMAGE}"
+# Package into a self-contained portable AppImage
+echo "Creating self-contained portable bundle: ${OUTPUT_APPIMAGE}"
+cat << 'HEADER' > "${OUTPUT_APPIMAGE}"
 #!/usr/bin/env bash
-# Self-contained MonoFLAC portable launcher
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_RUN="${SELF_DIR}/dist/MonoFLAC.AppDir/AppRun"
-if [ -f "${APP_RUN}" ]; then
-    exec "${APP_RUN}" "$@"
-else
-    python3 -m monoflac.main "$@"
+set -e
+# Self-contained MonoFLAC Portable AppImage
+TMPDIR="${TMPDIR:-/tmp}"
+APP_CACHE="${TMPDIR}/.monoflac_app_${USER}"
+
+EXTRACT=0
+if [ ! -d "${APP_CACHE}" ] || [ "${0}" -nt "${APP_CACHE}/.extracted" ]; then
+    EXTRACT=1
 fi
-EOF
-    chmod +x "${OUTPUT_APPIMAGE}"
-    echo "Portable executable created: ${OUTPUT_APPIMAGE}"
+
+if [ "${EXTRACT}" -eq 1 ]; then
+    rm -rf "${APP_CACHE}"
+    mkdir -p "${APP_CACHE}"
+    SKIP=$(awk '/^__ARCHIVE_FOLLOWS__/ { print NR + 1; exit 0; }' "${0}")
+    tail -n +${SKIP} "${0}" | tar -xz -C "${APP_CACHE}"
+    touch "${APP_CACHE}/.extracted"
 fi
+
+exec "${APP_CACHE}/AppRun" "$@"
+exit 0
+__ARCHIVE_FOLLOWS__
+HEADER
+
+tar -cz -C "${APP_DIR}" . >> "${OUTPUT_APPIMAGE}"
+chmod +x "${OUTPUT_APPIMAGE}"
+echo "Portable standalone executable created: ${OUTPUT_APPIMAGE} ($(du -h "${OUTPUT_APPIMAGE}" | cut -f1))"
 
 echo "=== Build Complete ==="

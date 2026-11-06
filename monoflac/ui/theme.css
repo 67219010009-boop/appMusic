@@ -16,7 +16,7 @@ headerbar, .titlebar {
     background-color: #000000;
     border-bottom: 1px solid #222222;
     color: #ffffff;
-    padding: 6px;
+    padding: 4px;
 }
 
 label {
@@ -54,7 +54,7 @@ button {
     color: #ffffff;
     border: 1px solid #333333;
     border-radius: 2px;
-    padding: 6px 12px;
+    padding: 4px 10px;
     font-weight: bold;
     transition-property: none;
 }
@@ -65,9 +65,64 @@ button:hover {
     border-color: #ffffff;
 }
 
+button:hover label {
+    color: #000000;
+}
+
 button:active {
     background-color: #cccccc;
     color: #000000;
+}
+
+button:active label {
+    color: #000000;
+}
+
+button.toggle-active {
+    background-color: #ffffff;
+    color: #000000;
+    border: 1px solid #ffffff;
+}
+
+button.toggle-active label {
+    color: #000000;
+}
+
+button.toggle-active:hover {
+    background-color: #dddddd;
+    color: #000000;
+    border-color: #ffffff;
+}
+
+button.toggle-active:hover label {
+    color: #000000;
+}
+
+button.icon-btn {
+    padding: 4px 6px;
+    background-color: #111111;
+    border: 1px solid #282828;
+    border-radius: 2px;
+}
+
+button.icon-btn:hover {
+    background-color: #222222;
+    border-color: #555555;
+}
+
+button.icon-btn-active {
+    background-color: #1c1c1c;
+    border: 1px solid #ffffff;
+}
+
+button.icon-btn-active:hover {
+    background-color: #282828;
+    border-color: #ffffff;
+}
+
+button.icon-btn:active,
+button.icon-btn-active:active {
+    background-color: #333333;
 }
 
 button.flat {
@@ -78,6 +133,35 @@ button.flat {
 button.flat:hover {
     background-color: #222222;
     color: #ffffff;
+}
+
+/* Menus and Dropdowns */
+menu {
+    background-color: #111111;
+    border: 1px solid #444444;
+    padding: 4px;
+}
+
+menuitem {
+    background-color: #111111;
+    color: #ffffff;
+    padding: 6px 14px;
+    font-size: 13px;
+}
+
+menuitem:hover {
+    background-color: #ffffff;
+    color: #000000;
+}
+
+menuitem:disabled {
+    color: #666666;
+    background-color: #111111;
+}
+
+separator {
+    background-color: #333333;
+    min-height: 1px;
 }
 
 entry {
@@ -136,6 +220,19 @@ treeview header button {
     background-color: #1a1a1a;
     border-left: 3px solid #ffffff;
     padding: 6px 8px;
+}
+
+paned separator {
+    background-color: #1a1a1a;
+    min-width: 1px;
+    min-height: 1px;
+}
+
+combobox button {
+    background-color: #111111;
+    color: #ffffff;
+    border: 1px solid #333333;
+    padding: 3px 8px;
 }
 
 /* Seek Scale / Slider */

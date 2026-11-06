@@ -7,6 +7,8 @@ from monoflac.core.playlist_manager import (
     TrackInfo,
     parse_uri_list,
     extract_track_info,
+    format_file_size,
+    format_bitrate,
 )
 
 class TestPlaylistManager(unittest.TestCase):
@@ -35,18 +37,27 @@ class TestPlaylistManager(unittest.TestCase):
         self.assertEqual(info.duration, 0.0)
         self.assertEqual(info.sample_rate, 0)
         self.assertEqual(info.bit_depth, 0)
+        self.assertEqual(info.file_size, 0)
+        self.assertEqual(info.bitrate, 0)
+
+    def test_format_size_and_bitrate_helpers(self):
+        self.assertEqual(format_file_size(86420000), "82.4 MB")
+        self.assertEqual(format_file_size(0), "—")
+        self.assertEqual(format_bitrate(2840000), "2840 kbps")
+        self.assertEqual(format_bitrate(0), "—")
 
     def test_flac_metadata_extraction(self):
-        # Create a dummy file and test extraction with mutagen FLAC mock
         dummy_flac = os.path.join(self.temp_dir.name, "hires_track.flac")
+        content = b"fLaCdummy" * 10000
         with open(dummy_flac, "wb") as f:
-            f.write(b"fLaCdummy")
+            f.write(content)
 
         mock_flac = MagicMock()
         mock_flac.info.length = 245.5
         mock_flac.info.sample_rate = 96000
         mock_flac.info.bits_per_sample = 24
         mock_flac.info.channels = 2
+        mock_flac.info.bitrate = 2854000
         mock_flac.get.side_effect = lambda k: {
             "title": ["Masterpiece"],
             "artist": ["Audiophile Artist"],
@@ -64,14 +75,17 @@ class TestPlaylistManager(unittest.TestCase):
             self.assertEqual(info.artist, "Audiophile Artist")
             self.assertEqual(info.sample_rate, 96000)
             self.assertEqual(info.bit_depth, 24)
+            self.assertEqual(info.file_size, len(content))
+            self.assertEqual(info.bitrate, 2854000)
             self.assertTrue(info.is_hi_res)
             self.assertIn("[HI-RES]", info.format_badge())
             self.assertIn("24-bit / 96.0 kHz", info.format_badge())
+            self.assertIn("2854 kbps", info.format_badge())
+            self.assertIn("MB", info.format_badge())
 
     def test_save_and_load_persistence(self):
         self.manager.create_playlist("Jazz")
         self.manager.set_active_playlist("Jazz")
-        # Add a dummy track
         dummy_track = TrackInfo(
             path="/tmp/test.flac",
             title="Take Five",
@@ -81,11 +95,12 @@ class TestPlaylistManager(unittest.TestCase):
             sample_rate=96000,
             bit_depth=24,
             channels=2,
+            file_size=52428800,
+            bitrate=1294000
         )
         self.manager.add_track_to_playlist("Jazz", dummy_track)
         self.manager.save()
 
-        # Load fresh manager
         manager2 = PlaylistManager(config_path=self.config_path)
         self.assertIn("Jazz", manager2.get_playlist_names())
         self.assertEqual(manager2.get_active_playlist_name(), "Jazz")
@@ -94,6 +109,8 @@ class TestPlaylistManager(unittest.TestCase):
         self.assertEqual(tracks[0].title, "Take Five")
         self.assertEqual(tracks[0].sample_rate, 96000)
         self.assertEqual(tracks[0].bit_depth, 24)
+        self.assertEqual(tracks[0].file_size, 52428800)
+        self.assertEqual(tracks[0].bitrate, 1294000)
 
     def test_remove_track_and_delete_playlist(self):
         self.manager.create_playlist("To Delete")
@@ -104,6 +121,34 @@ class TestPlaylistManager(unittest.TestCase):
         self.assertEqual(len(self.manager.get_tracks("To Delete")), 0)
         self.manager.remove_playlist("To Delete")
         self.assertNotIn("To Delete", self.manager.get_playlist_names())
+
+    def test_move_track_in_playlist(self):
+        self.manager.create_playlist("Queue")
+        t1 = TrackInfo("/tmp/1.flac", "Track 1", "Artist", "Album", 100.0)
+        t2 = TrackInfo("/tmp/2.flac", "Track 2", "Artist", "Album", 200.0)
+        t3 = TrackInfo("/tmp/3.flac", "Track 3", "Artist", "Album", 300.0)
+        self.manager.playlists["Queue"] = [t1, t2, t3]
+
+        # Move track 0 to position 2: [t2, t3, t1]
+        success = self.manager.move_track("Queue", 0, 2)
+        self.assertTrue(success)
+        tracks = self.manager.get_tracks("Queue")
+        self.assertEqual(tracks[0].title, "Track 2")
+        self.assertEqual(tracks[1].title, "Track 3")
+        self.assertEqual(tracks[2].title, "Track 1")
+
+        # Move track 2 back to position 0: [t1, t2, t3]
+        success2 = self.manager.move_track("Queue", 2, 0)
+        self.assertTrue(success2)
+        tracks2 = self.manager.get_tracks("Queue")
+        self.assertEqual(tracks2[0].title, "Track 1")
+        self.assertEqual(tracks2[1].title, "Track 2")
+        self.assertEqual(tracks2[2].title, "Track 3")
+
+        # Out of bounds moves should return False
+        self.assertFalse(self.manager.move_track("Queue", -1, 1))
+        self.assertFalse(self.manager.move_track("Queue", 0, 99))
+        self.assertFalse(self.manager.move_track("Nonexistent", 0, 1))
 
 if __name__ == "__main__":
     unittest.main()

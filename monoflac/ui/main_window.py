@@ -1,17 +1,18 @@
 import os
 import random
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 import gi
 
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, GLib, Pango
 
-from monoflac.core.audio_engine import AudioEngine
+from monoflac.core.audio_engine import AudioEngine, get_available_audio_devices
 from monoflac.core.playlist_manager import PlaylistManager, TrackInfo, extract_track_info
 from monoflac.core.lyrics_parser import load_lyrics_for_file
 from monoflac.ui.playlist_view import PlaylistView, format_seconds
 from monoflac.ui.lyrics_view import LyricsView
 from monoflac.ui.theme import apply_monochrome_theme
+from monoflac.ui.icons import get_icon_pixbuf
 
 class MainWindow(Gtk.Window):
     """
@@ -24,7 +25,7 @@ class MainWindow(Gtk.Window):
         if application:
             self.set_application(application)
 
-        self.set_default_size(980, 640)
+        self.set_default_size(1020, 660)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.get_style_context().add_class("monoflac-window")
 
@@ -36,7 +37,10 @@ class MainWindow(Gtk.Window):
         self.playing_playlist_name: str = self.playlist_manager.get_active_playlist_name()
         self.current_track_index: int = -1
         self.is_seeking: bool = False
-        self.loop_mode: str = "ALL"  # "OFF", "ALL", "ONE"
+        
+        # Dedicated Playback Modes
+        # 0 = off, 1 = loop all, 2 = repeat one
+        self.play_mode: int = 1  # default: loop all
         self.shuffle_mode: bool = False
 
         self._build_ui()
@@ -60,7 +64,7 @@ class MainWindow(Gtk.Window):
 
         # Center Paned (Left: Playlist, Right: Synced Lyrics)
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        self.paned.set_position(540)
+        self.paned.set_position(580)
 
         # Left: Playlist section
         left_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -72,7 +76,8 @@ class MainWindow(Gtk.Window):
         self.playlist_view = PlaylistView(
             on_track_activated=self._on_track_activated,
             on_files_dropped=self._on_files_dropped,
-            on_remove_track=self._on_remove_track
+            on_remove_track=self._on_remove_track,
+            on_tracks_reordered=self._on_tracks_reordered,
         )
         left_box.pack_start(self.playlist_view, True, True, 0)
         self.paned.pack1(left_box, resize=True, shrink=False)
@@ -143,12 +148,12 @@ class MainWindow(Gtk.Window):
         btn_add_files.connect("clicked", self._on_add_files_clicked)
         bar.pack_start(btn_add_files, False, False, 0)
 
-        # Output Mode Selector (ALSA Direct vs Auto)
-        self.btn_audio_mode = Gtk.Button(label="ALSA (Bit-Perfect)")
-        self.btn_audio_mode.get_style_context().add_class("hi-res-badge")
-        self.btn_audio_mode.set_tooltip_text("Click to toggle: ALSA Direct Hardware (Bit-Perfect) or Auto System")
-        self.btn_audio_mode.connect("clicked", self._on_toggle_audio_mode)
-        bar.pack_start(self.btn_audio_mode, False, False, 0)
+        # DAC / Audio Output Device Selector Button
+        self.btn_audio_device = Gtk.Button(label="OUTPUT: ALSA (default) ▾")
+        self.btn_audio_device.get_style_context().add_class("hi-res-badge")
+        self.btn_audio_device.set_tooltip_text("Click to choose DAC / Sound Card output")
+        self.btn_audio_device.connect("clicked", self._on_open_dac_menu)
+        bar.pack_start(self.btn_audio_device, False, False, 0)
 
         return bar
 
@@ -192,8 +197,8 @@ class MainWindow(Gtk.Window):
         # Controls & Volume Row
         ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
-        self.btn_prev = Gtk.Button(label="⏮")
-        self.btn_prev.set_tooltip_text("Previous track")
+        self.btn_prev = Gtk.Button(label="|<")
+        self.btn_prev.set_tooltip_text("Previous track (or restart if > 5s)")
         self.btn_prev.connect("clicked", lambda b: self.play_previous())
         ctrl_row.pack_start(self.btn_prev, False, False, 0)
 
@@ -202,42 +207,107 @@ class MainWindow(Gtk.Window):
         self.btn_play_pause.connect("clicked", lambda b: self.toggle_play_pause())
         ctrl_row.pack_start(self.btn_play_pause, False, False, 0)
 
-        self.btn_stop = Gtk.Button(label="⏹")
+        self.btn_stop = Gtk.Button(label="■")
         self.btn_stop.set_tooltip_text("Stop")
         self.btn_stop.connect("clicked", lambda b: self.stop_playback())
         ctrl_row.pack_start(self.btn_stop, False, False, 0)
 
-        self.btn_next = Gtk.Button(label="⏭")
+        self.btn_next = Gtk.Button(label=">|")
         self.btn_next.set_tooltip_text("Next track")
         self.btn_next.connect("clicked", lambda b: self.play_next())
         ctrl_row.pack_start(self.btn_next, False, False, 0)
 
-        # Repeat Button - Strictly Text / No Emoji
-        self.btn_repeat = Gtk.Button(label="RPT: ALL")
-        self.btn_repeat.set_tooltip_text("Loop Mode (ALL / ONE / OFF)")
-        self.btn_repeat.connect("clicked", self._on_toggle_repeat)
-        ctrl_row.pack_start(self.btn_repeat, False, False, 0)
+        # Play mode cycle button (3-state): OFF -> LOOP ALL -> REPEAT 1 -> OFF
+        self.btn_play_mode = Gtk.Button()
+        self.btn_play_mode.get_style_context().add_class("icon-btn")
+        self.img_play_mode = Gtk.Image()
+        self.btn_play_mode.set_image(self.img_play_mode)
+        self.btn_play_mode.set_always_show_image(True)
+        self.btn_play_mode.connect("clicked", self._on_cycle_play_mode)
+        ctrl_row.pack_start(self.btn_play_mode, False, False, 0)
 
-        # Shuffle Button - Strictly Text / No Emoji
-        self.btn_shuffle = Gtk.Button(label="SHUF: OFF")
-        self.btn_shuffle.set_tooltip_text("Shuffle Mode (ON / OFF)")
+        # Shuffle button
+        self.btn_shuffle = Gtk.Button()
+        self.btn_shuffle.get_style_context().add_class("icon-btn")
+        self.img_shuffle = Gtk.Image()
+        self.btn_shuffle.set_image(self.img_shuffle)
+        self.btn_shuffle.set_always_show_image(True)
         self.btn_shuffle.connect("clicked", self._on_toggle_shuffle)
         ctrl_row.pack_start(self.btn_shuffle, False, False, 0)
 
-        # Volume - Strictly Text / No Emoji
+        self._update_play_mode_ui()
+        self._update_shuffle_ui()
+
+        # Volume Controls
         self.lbl_vol = Gtk.Label(label="VOL")
         self.lbl_vol.get_style_context().add_class("dim-label")
         ctrl_row.pack_start(self.lbl_vol, False, False, 0)
 
         self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
         self.vol_scale.set_value(1.0)
-        self.vol_scale.set_size_request(90, -1)
+        self.vol_scale.set_size_request(100, -1)
         self.vol_scale.set_draw_value(False)
         self.vol_scale.connect("value-changed", self._on_volume_changed)
         ctrl_row.pack_start(self.vol_scale, False, False, 0)
 
         bar.pack_start(ctrl_row, False, False, 0)
         return bar
+
+    def _on_open_dac_menu(self, btn: Gtk.Button) -> None:
+        """Presents a clean dropdown menu listing detected DACs and audio hardware."""
+        devices = get_available_audio_devices()
+        menu = Gtk.Menu()
+
+        default_devs = [d for d in devices if d.get("type") == "default"]
+        dac_devs = [d for d in devices if d.get("is_dac")]
+        no_dac_devs = [d for d in devices if d.get("type") == "none"]
+        alsa_devs = [d for d in devices if d.get("type") == "alsa" and not d.get("is_dac")]
+
+        # 1. System Default
+        for dev in default_devs:
+            item = Gtk.MenuItem(label=dev["name"])
+            item.connect("activate", self._on_select_dac, dev)
+            menu.append(item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        # 2. DAC section (or 'DAC: ไม่มี')
+        if dac_devs:
+            for dev in dac_devs:
+                item = Gtk.MenuItem(label=dev["name"])
+                item.connect("activate", self._on_select_dac, dev)
+                menu.append(item)
+        else:
+            item = Gtk.MenuItem(label="DAC: ไม่มี (ไม่พบ DAC ภายนอก)")
+            item.set_sensitive(False)
+            menu.append(item)
+
+        # 3. Direct ALSA soundcards & endpoints
+        if alsa_devs:
+            menu.append(Gtk.SeparatorMenuItem())
+            for dev in alsa_devs:
+                item = Gtk.MenuItem(label=dev["name"])
+                item.connect("activate", self._on_select_dac, dev)
+                menu.append(item)
+
+        menu.show_all()
+        menu.popup_at_widget(btn, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, Gtk.get_current_event())
+
+    def _on_select_dac(self, item: Gtk.MenuItem, dev_info: Dict[str, Any]) -> None:
+        dev_id = dev_info["device"]
+        dev_name = dev_info["name"]
+
+        if dev_id == "default":
+            self.audio_engine.set_output_mode("auto")
+            short_name = "Auto"
+        elif dev_info.get("is_dac"):
+            self.audio_engine.set_output_mode("alsa", device=dev_id)
+            short_name = f"DAC ({dev_id})"
+        else:
+            self.audio_engine.set_output_mode("alsa", device=dev_id)
+            short_name = f"ALSA ({dev_id})"
+
+        self.btn_audio_device.set_label(f"OUTPUT: {short_name} ▾")
 
     def _refresh_playlist_combo(self) -> None:
         self.playlist_combo.remove_all()
@@ -251,7 +321,6 @@ class MainWindow(Gtk.Window):
     def _load_active_playlist_tracks(self) -> None:
         tracks = self.playlist_manager.get_tracks()
         self.playlist_view.set_tracks(tracks)
-        # Only highlight if viewing currently playing playlist
         if self.playlist_manager.get_active_playlist_name() == self.playing_playlist_name:
             if 0 <= self.current_track_index < len(tracks):
                 self.playlist_view.set_active_track_index(self.current_track_index)
@@ -337,18 +406,6 @@ class MainWindow(Gtk.Window):
                 self._load_active_playlist_tracks()
         dialog.destroy()
 
-    def _on_toggle_audio_mode(self, btn: Gtk.Button) -> None:
-        if self.audio_engine.output_mode == "alsa":
-            self.audio_engine.set_output_mode("auto")
-            self.btn_audio_mode.set_label("Auto (System)")
-            self.btn_audio_mode.get_style_context().remove_class("bitperfect-badge")
-            self.btn_audio_mode.get_style_context().add_class("hi-res-badge")
-        else:
-            self.audio_engine.set_output_mode("alsa", "default")
-            self.btn_audio_mode.set_label("ALSA (Bit-Perfect)")
-            self.btn_audio_mode.get_style_context().remove_class("hi-res-badge")
-            self.btn_audio_mode.get_style_context().add_class("bitperfect-badge")
-
     def _on_track_activated(self, index: int) -> None:
         active_pl = self.playlist_manager.get_active_playlist_name()
         self.play_track_at_index(index, playlist_name=active_pl)
@@ -406,7 +463,7 @@ class MainWindow(Gtk.Window):
         self.lbl_audio_badge.set_text(track.format_badge())
 
         self.audio_engine.play()
-        self.btn_play_pause.set_label("⏸")
+        self.btn_play_pause.set_label("||")
         return True
 
     def toggle_play_pause(self) -> None:
@@ -415,7 +472,7 @@ class MainWindow(Gtk.Window):
             self.btn_play_pause.set_label("▶")
         elif self.audio_engine.is_paused:
             self.audio_engine.play()
-            self.btn_play_pause.set_label("⏸")
+            self.btn_play_pause.set_label("||")
         else:
             tracks = self.playlist_manager.get_tracks(self.playing_playlist_name)
             if tracks:
@@ -434,6 +491,11 @@ class MainWindow(Gtk.Window):
         if not tracks:
             return
 
+        # If repeat single track is enabled, replay current track
+        if self.play_mode == 2:
+            self.play_track_at_index(self.current_track_index, playlist_name=self.playing_playlist_name)
+            return
+
         attempts = 0
         total_tracks = len(tracks)
 
@@ -443,7 +505,7 @@ class MainWindow(Gtk.Window):
             else:
                 next_idx = self.current_track_index + 1
                 if next_idx >= total_tracks:
-                    if self.loop_mode == "ALL":
+                    if self.play_mode == 1:
                         next_idx = 0
                     else:
                         self.stop_playback()
@@ -462,7 +524,8 @@ class MainWindow(Gtk.Window):
         if not tracks:
             return
 
-        if self.audio_engine.get_position() > 3.0:
+        # Requirement: If track has played for more than 5.0 seconds, restart it from 0.0
+        if self.audio_engine.get_position() > 5.0:
             self.audio_engine.seek(0.0)
             self.seek_scale.set_value(0.0)
             self.lbl_elapsed.set_text("00:00")
@@ -474,7 +537,7 @@ class MainWindow(Gtk.Window):
             self.play_track_at_index(prev_idx, playlist_name=self.playing_playlist_name)
 
     def _on_audio_eos(self) -> None:
-        if self.loop_mode == "ONE":
+        if self.play_mode == 2:
             self.audio_engine.seek(0.0)
             self.audio_engine.play()
         else:
@@ -509,15 +572,96 @@ class MainWindow(Gtk.Window):
         val = scale.get_value()
         self.audio_engine.set_volume(val)
 
-    def _on_toggle_repeat(self, btn: Gtk.Button) -> None:
-        modes = ["ALL", "ONE", "OFF"]
-        idx = (modes.index(self.loop_mode) + 1) % len(modes)
-        self.loop_mode = modes[idx]
-        btn.set_label(f"RPT: {self.loop_mode}")
-
     def _on_toggle_shuffle(self, btn: Gtk.Button) -> None:
         self.shuffle_mode = not self.shuffle_mode
-        btn.set_label("SHUF: ON" if self.shuffle_mode else "SHUF: OFF")
+        self._update_shuffle_ui()
+
+    def _on_cycle_play_mode(self, btn: Gtk.Button) -> None:
+        # cycle: 1 (LOOP ALL) -> 2 (REPEAT 1) -> 0 (OFF) -> 1 (LOOP ALL)
+        self.play_mode = (self.play_mode % 3) + 1
+        if self.play_mode > 2:
+            self.play_mode = 0
+        self._update_play_mode_ui()
+
+    def _update_play_mode_ui(self) -> None:
+        if not hasattr(self, "img_play_mode"):
+            return
+        ctx = self.btn_play_mode.get_style_context()
+        if self.play_mode == 0:  # OFF
+            self.img_play_mode.set_from_pixbuf(get_icon_pixbuf("repeat_off", 18))
+            self.btn_play_mode.set_tooltip_text("Repeat: Off")
+            ctx.remove_class("icon-btn-active")
+        elif self.play_mode == 1:  # LOOP ALL
+            self.img_play_mode.set_from_pixbuf(get_icon_pixbuf("repeat_all", 18))
+            self.btn_play_mode.set_tooltip_text("Repeat: All (Loop Playlist)")
+            ctx.add_class("icon-btn-active")
+        elif self.play_mode == 2:  # REPEAT ONE
+            self.img_play_mode.set_from_pixbuf(get_icon_pixbuf("repeat_one", 18))
+            self.btn_play_mode.set_tooltip_text("Repeat: One (Current Track)")
+            ctx.add_class("icon-btn-active")
+
+    def _update_shuffle_ui(self) -> None:
+        if not hasattr(self, "img_shuffle"):
+            return
+        ctx = self.btn_shuffle.get_style_context()
+        if self.shuffle_mode:
+            self.img_shuffle.set_from_pixbuf(get_icon_pixbuf("shuffle_on", 18))
+            self.btn_shuffle.set_tooltip_text("Shuffle: On")
+            ctx.add_class("icon-btn-active")
+        else:
+            self.img_shuffle.set_from_pixbuf(get_icon_pixbuf("shuffle_off", 18))
+            self.btn_shuffle.set_tooltip_text("Shuffle: Off")
+            ctx.remove_class("icon-btn-active")
+
+    @property
+    def btn_loop_all(self) -> Gtk.Button:
+        return self.btn_play_mode
+
+    @property
+    def loop_all_enabled(self) -> bool:
+        return self.play_mode == 1
+
+    @loop_all_enabled.setter
+    def loop_all_enabled(self, val: bool) -> None:
+        if val:
+            self.play_mode = 1
+        elif self.play_mode == 1:
+            self.play_mode = 0
+        self._update_play_mode_ui()
+
+    @property
+    def repeat_one_enabled(self) -> bool:
+        return self.play_mode == 2
+
+    @repeat_one_enabled.setter
+    def repeat_one_enabled(self, val: bool) -> None:
+        if val:
+            self.play_mode = 2
+        elif self.play_mode == 2:
+            self.play_mode = 0
+        self._update_play_mode_ui()
+
+    def _on_tracks_reordered(self, new_tracks: List[TrackInfo]) -> None:
+        active_pl = self.playlist_manager.get_active_playlist_name()
+        old_tracks = self.playlist_manager.get_tracks(active_pl)
+        if self.playing_playlist_name == active_pl and 0 <= self.current_track_index < len(old_tracks):
+            playing_track = old_tracks[self.current_track_index]
+            self.current_track_index = next(
+                (idx for idx, t in enumerate(new_tracks) if t is playing_track),
+                self.current_track_index
+            )
+        self.playlist_manager.playlists[active_pl] = list(new_tracks)
+        self.playlist_manager.save()
+
+    def _on_track_reordered(self, new_order: List[int]) -> None:
+        active_pl = self.playlist_manager.get_active_playlist_name()
+        old_tracks = self.playlist_manager.get_tracks(active_pl)
+        if not old_tracks:
+            return
+        valid_indices = [i for i in new_order if 0 <= i < len(old_tracks)]
+        if len(valid_indices) == len(old_tracks):
+            new_tracks = [old_tracks[i] for i in valid_indices]
+            self._on_tracks_reordered(new_tracks)
 
     def _on_window_key_press(self, widget, event: Gdk.EventKey) -> bool:
         if event.keyval == Gdk.KEY_space:

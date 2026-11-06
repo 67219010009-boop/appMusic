@@ -6,6 +6,23 @@ from typing import List, Dict, Optional, Any
 
 SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".wave", ".ogg", ".oga"}
 
+def format_file_size(size_bytes: int) -> str:
+    """Formats file size in bytes to a human-readable string (e.g. 82.4 MB)."""
+    if size_bytes <= 0:
+        return "—"
+    mb = size_bytes / (1024 * 1024)
+    if mb >= 1000:
+        gb = mb / 1024
+        return f"{gb:.2f} GB"
+    return f"{mb:.1f} MB"
+
+def format_bitrate(bitrate_bps: int) -> str:
+    """Formats bitrate in bits per second to kbit/s string (e.g. 2854 kbps)."""
+    if bitrate_bps <= 0:
+        return "—"
+    kbps = int(round(bitrate_bps / 1000.0))
+    return f"{kbps} kbps"
+
 @dataclass
 class TrackInfo:
     path: str
@@ -16,6 +33,8 @@ class TrackInfo:
     sample_rate: int = 0
     bit_depth: int = 0
     channels: int = 2
+    file_size: int = 0
+    bitrate: int = 0
 
     @property
     def is_hi_res(self) -> bool:
@@ -29,7 +48,15 @@ class TrackInfo:
             res_str = f"{bits} / {rate_khz}"
         else:
             res_str = rate_khz
-        return f"{'[HI-RES] ' if self.is_hi_res else ''}{res_str} {ext}"
+
+        details = []
+        if self.bitrate > 0:
+            details.append(format_bitrate(self.bitrate))
+        if self.file_size > 0:
+            details.append(format_file_size(self.file_size))
+
+        extra_str = f" • {' • '.join(details)}" if details else ""
+        return f"{'[HI-RES] ' if self.is_hi_res else ''}{res_str} {ext}{extra_str}"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -45,6 +72,8 @@ class TrackInfo:
             sample_rate=int(data.get("sample_rate", 0)),
             bit_depth=int(data.get("bit_depth", 0)),
             channels=int(data.get("channels", 2)),
+            file_size=int(data.get("file_size", 0)),
+            bitrate=int(data.get("bitrate", 0)),
         )
 
 def parse_uri_list(uri_data: str) -> List[str]:
@@ -68,8 +97,7 @@ def parse_uri_list(uri_data: str) -> List[str]:
 
 def extract_track_info(file_path: str) -> TrackInfo:
     """
-    Extracts audio metadata and stream specifications from audio files.
-    Prefers FLAC-specific properties (true bit depth and sample rate).
+    Extracts audio metadata, file size, bitrate, and stream specifications from audio files.
     """
     basename = os.path.basename(file_path)
     title = os.path.splitext(basename)[0]
@@ -79,6 +107,8 @@ def extract_track_info(file_path: str) -> TrackInfo:
     sample_rate = 0
     bit_depth = 0
     channels = 2
+    file_size = 0
+    bitrate = 0
 
     if not os.path.isfile(file_path):
         return TrackInfo(
@@ -90,7 +120,14 @@ def extract_track_info(file_path: str) -> TrackInfo:
             sample_rate=sample_rate,
             bit_depth=bit_depth,
             channels=channels,
+            file_size=file_size,
+            bitrate=bitrate,
         )
+
+    try:
+        file_size = os.path.getsize(file_path)
+    except Exception:
+        file_size = 0
 
     try:
         from mutagen.flac import FLAC
@@ -100,6 +137,8 @@ def extract_track_info(file_path: str) -> TrackInfo:
             sample_rate = int(audio.info.sample_rate)
             bit_depth = int(audio.info.bits_per_sample)
             channels = int(audio.info.channels)
+            if hasattr(audio.info, "bitrate") and audio.info.bitrate:
+                bitrate = int(audio.info.bitrate)
 
         if audio.get("title"):
             title = audio["title"][0]
@@ -116,6 +155,7 @@ def extract_track_info(file_path: str) -> TrackInfo:
                 sample_rate = int(getattr(gen_audio.info, "sample_rate", 0))
                 bit_depth = int(getattr(gen_audio.info, "bits_per_sample", 16))
                 channels = int(getattr(gen_audio.info, "channels", 2))
+                bitrate = int(getattr(gen_audio.info, "bitrate", 0))
                 if gen_audio.tags:
                     for k in ("title", "TITLE"):
                         if k in gen_audio.tags:
@@ -129,6 +169,10 @@ def extract_track_info(file_path: str) -> TrackInfo:
         except Exception:
             pass
 
+    # If bitrate was not directly provided by decoder, calculate from file size and duration
+    if bitrate <= 0 and file_size > 0 and duration > 0:
+        bitrate = int(round((file_size * 8.0) / duration))
+
     return TrackInfo(
         path=file_path,
         title=title,
@@ -138,6 +182,8 @@ def extract_track_info(file_path: str) -> TrackInfo:
         sample_rate=sample_rate,
         bit_depth=bit_depth,
         channels=channels,
+        file_size=file_size,
+        bitrate=bitrate,
     )
 
 def scan_paths_recursively(paths: List[str]) -> List[str]:
@@ -253,6 +299,21 @@ class PlaylistManager:
             return True
         return False
 
+    def move_track(self, playlist_name: str, src_index: int, dest_index: int) -> bool:
+        tracks = self.playlists.get(playlist_name)
+        if tracks is None:
+            return False
+        if not (0 <= src_index < len(tracks)):
+            return False
+        if not (0 <= dest_index < len(tracks)):
+            return False
+        if src_index == dest_index:
+            return True
+        track = tracks.pop(src_index)
+        tracks.insert(dest_index, track)
+        self.save()
+        return True
+
     def save(self) -> None:
         data = {
             "active_playlist": self.active_playlist_name,
@@ -281,7 +342,16 @@ class PlaylistManager:
                 data = json.load(f)
             loaded_playlists: Dict[str, List[TrackInfo]] = {}
             for name, track_list in data.get("playlists", {}).items():
-                loaded_playlists[name] = [TrackInfo.from_dict(t) for t in track_list]
+                loaded_tracks = []
+                for t in track_list:
+                    track_obj = TrackInfo.from_dict(t)
+                    # Self-heal missing file_size or bitrate from older configs
+                    if (track_obj.file_size <= 0 or track_obj.bitrate <= 0) and os.path.isfile(track_obj.path):
+                        fresh = extract_track_info(track_obj.path)
+                        track_obj.file_size = fresh.file_size
+                        track_obj.bitrate = fresh.bitrate
+                    loaded_tracks.append(track_obj)
+                loaded_playlists[name] = loaded_tracks
 
             if not loaded_playlists:
                 loaded_playlists = {"Default": []}
