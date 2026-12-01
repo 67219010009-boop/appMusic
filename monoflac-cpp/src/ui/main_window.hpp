@@ -1,0 +1,113 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include <QLabel>
+#include <QMainWindow>
+#include <QPushButton>
+#include <QSplitter>
+#include <QTabBar>
+#include <QTimer>
+
+#include "core/audio_engine.hpp"
+#include "core/mpris.hpp"
+#include "core/playlist_store.hpp"
+#include "ui/eq_panel.hpp"
+#include "ui/lyrics_view.hpp"
+#include "ui/widgets.hpp"
+
+namespace monoflac {
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
+
+    void addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play);
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    void buildUi();
+    void setupShortcuts();
+    void refreshPlaylistTabs();
+    void loadActivePlaylistTable();
+    void updateTrackCountLabel();
+    void updatePlayModeUi();
+    void updateShuffleUi();
+    void saveAllSettings();
+    double effectiveDuration() const;
+
+    bool playTrackAtIndex(int index, const std::string& playlist_name = "");
+    void moveTrackInActivePlaylist(int from_row, int to_row);
+    void removeSelectedTrack();
+    void togglePlayPause();
+    void stopPlayback();
+    void playNext(bool from_eos = false);
+    void playPrevious();
+    void seekToFraction(double fraction);
+    void seekRelative(double delta_sec);
+    void adjustVolume(double delta);
+    void toggleMute();
+    void openDacMenu();
+    void onClockTick();
+
+    AudioEngine engine_;
+    PlaylistStore store_;
+    MprisService* mpris_ = nullptr;
+
+    std::string playing_playlist_ = "Default";
+    int current_track_index_ = -1;
+    double known_track_duration_ = 0.0;
+    int play_mode_ = 1;  // 0 = Off, 1 = Loop All, 2 = Repeat One
+    bool shuffle_mode_ = false;
+    bool is_seeking_ = false;
+    double pre_mute_vol_ = 0.5;
+    bool syncing_tabs_ = false;
+
+    QTimer* clock_timer_ = nullptr;
+
+    // Top bar
+    QPushButton* btn_prev_ = nullptr;
+    QPushButton* btn_play_pause_ = nullptr;
+    QPushButton* btn_stop_ = nullptr;
+    QPushButton* btn_next_ = nullptr;
+    QLabel* lbl_elapsed_ = nullptr;
+    ClickSeekSlider* seek_slider_ = nullptr;
+    QLabel* lbl_total_ = nullptr;
+    QPushButton* btn_vol_down_ = nullptr;
+    ClickSeekSlider* vol_slider_ = nullptr;
+    QPushButton* btn_vol_up_ = nullptr;
+    QPushButton* btn_eq_toggle_ = nullptr;
+    QPushButton* btn_lrc_toggle_ = nullptr;
+
+    // Tab bar row
+    QTabBar* tab_bar_ = nullptr;
+    QPushButton* btn_move_up_ = nullptr;
+    QPushButton* btn_move_down_ = nullptr;
+    QPushButton* btn_play_mode_ = nullptr;
+    QPushButton* btn_shuffle_ = nullptr;
+
+    // Center
+    QSplitter* splitter_ = nullptr;
+    PlaylistTableWidget* table_ = nullptr;
+    LyricsView* lyrics_view_ = nullptr;
+
+    // EQ drawer
+    EqPanel* eq_panel_ = nullptr;
+
+    // Status bar
+    QLabel* lbl_now_playing_ = nullptr;
+    QLabel* lbl_track_count_ = nullptr;
+    QLabel* lbl_audio_spec_ = nullptr;
+    QPushButton* btn_dac_ = nullptr;
+};
+
+}  // namespace monoflac

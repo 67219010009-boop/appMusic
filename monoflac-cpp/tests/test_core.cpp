@@ -1,0 +1,285 @@
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+#include "core/audio_engine.hpp"
+#include "core/equalizer.hpp"
+#include "core/lrc_parser.hpp"
+#include "core/metadata.hpp"
+#include "core/playlist_store.hpp"
+
+using namespace monoflac;
+
+namespace {
+
+std::string writeTestWavFile(const std::string& path, int duration_sec, int sample_rate = 44100) {
+    const uint16_t channels = 2;
+    const uint16_t bits = 16;
+    const uint32_t num_frames = static_cast<uint32_t>(duration_sec * sample_rate);
+    const uint32_t data_bytes = num_frames * channels * (bits / 8);
+    const uint32_t chunk_size = 36 + data_bytes;
+    const uint32_t byte_rate = sample_rate * channels * (bits / 8);
+    const uint16_t block_align = channels * (bits / 8);
+
+    std::ofstream f(path, std::ios::binary);
+    auto w16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+    auto w32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+
+    f.write("RIFF", 4);
+    w32(chunk_size);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    w32(16);
+    w16(1);  // PCM
+    w16(channels);
+    w32(static_cast<uint32_t>(sample_rate));
+    w32(byte_rate);
+    w16(block_align);
+    w16(bits);
+    f.write("data", 4);
+    w32(data_bytes);
+
+    std::vector<int16_t> block(4096 * channels, 0);
+    uint32_t written = 0;
+    while (written < num_frames) {
+        uint32_t chunk = std::min<uint32_t>(4096, num_frames - written);
+        for (uint32_t i = 0; i < chunk; ++i) {
+            double t = static_cast<double>(written + i) / sample_rate;
+            int16_t s = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 440.0 * t) * 8000.0);
+            block[2 * i] = s;
+            block[2 * i + 1] = s;
+        }
+        f.write(reinterpret_cast<const char*>(block.data()), chunk * channels * 2);
+        written += chunk;
+    }
+    return path;
+}
+
+void testEqualizerBypassAndResponse() {
+    EqualizerDSP dsp;
+    constexpr int sr = 44100;
+    constexpr size_t n = 4096;
+    std::vector<float> buf(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        float s = 0.1f * std::sin(2.0f * 3.14159265f * 1000.0f * static_cast<float>(i) / sr);
+        buf[2 * i] = s;
+        buf[2 * i + 1] = s;
+    }
+    auto orig = buf;
+
+    assert(dsp.isBypass());
+    dsp.processInterleaved(buf.data(), n, sr, 2);
+    assert(buf == orig);
+
+    dsp.setEnabled(true);
+    dsp.setBandGain(5, 12.0);
+    assert(!dsp.isBypass());
+    dsp.processInterleaved(buf.data(), n, sr, 2);
+
+    double in_sq = 0.0, out_sq = 0.0;
+    for (size_t i = n; i < n * 2; ++i) {
+        in_sq += orig[i] * orig[i];
+        out_sq += buf[i] * buf[i];
+    }
+    double gain_db = 20.0 * std::log10(std::sqrt(out_sq / in_sq));
+    assert(gain_db > 9.0 && gain_db < 13.5);
+
+    dsp.setPreamp(12.0);
+    std::vector<float> loud(1024, 0.95f);
+    dsp.processInterleaved(loud.data(), 512, sr, 2);
+    for (float v : loud) {
+        assert(v <= 1.0f && v >= -1.0f);
+    }
+
+    std::vector<float> mono96(512, 0.1f);
+    dsp.processInterleaved(mono96.data(), 512, 96000, 1);
+    std::vector<float> stereo192(1024, 0.1f);
+    dsp.processInterleaved(stereo192.data(), 512, 192000, 2);
+
+    assert(!getEqPresets().empty());
+    for (const auto& p : getEqPresets()) {
+        for (double g : p.gains) {
+            assert(g >= kEqMinDb && g <= kEqMaxDb);
+        }
+    }
+    std::cout << "[PASS] testEqualizerBypassAndResponse\n";
+}
+
+void testLrcParserAndEmbeddedFallback() {
+    std::string lrc =
+        "[00:05.00]v1: <00:05.00>Hello <00:05.50>World\n"
+        "[00:10.50][00:20.00]Chorus line\n";
+    auto lines = parseLrcContent(lrc);
+    assert(lines.size() == 3);
+    assert(lines[0].text == "Hello World");
+    assert(std::abs(lines[0].time_sec - 5.0) < 1e-3);
+    assert(lines[1].text == "Chorus line");
+    assert(std::abs(lines[2].time_sec - 20.0) < 1e-3);
+
+    assert(findActiveLyricIndex(lines, 1.0) == -1);
+    assert(findActiveLyricIndex(lines, 6.0) == 0);
+    assert(findActiveLyricIndex(lines, 15.0) == 1);
+    assert(findActiveLyricIndex(lines, 25.0) == 2);
+
+    // Unsynced embedded lyrics fallback
+    auto unsynced = loadLyricsForAudioFile("/nonexistent/song.flac", "Line A\nLine B\n");
+    assert(unsynced.size() == 2);
+    assert(unsynced[0].text == "Line A");
+    assert(findActiveLyricIndex(unsynced, 5.0) == -1);
+    std::cout << "[PASS] testLrcParserAndEmbeddedFallback\n";
+}
+
+void testMetadataFormatSpec() {
+    TrackInfo t;
+    t.path = "/tmp/song.flac";
+    t.bit_depth = 24;
+    t.sample_rate = 96000;
+    t.bitrate = 2854000;
+    std::string spec = t.formatSpec();
+    assert(spec.find("HI-RES") == std::string::npos);
+    assert(spec.find("24-bit / 96.0 kHz") != std::string::npos);
+    assert(spec.find("2854 kbps") != std::string::npos);
+    assert(formatSeconds(125.0) == "02:05");
+    std::cout << "[PASS] testMetadataFormatSpec\n";
+}
+
+void testPlaylistStoreReorderAndPersistence() {
+    namespace fs = std::filesystem;
+    std::string tmp_dir = (fs::temp_directory_path() / "monoflac_cpp_test").string();
+    fs::remove_all(tmp_dir);
+
+    {
+        PlaylistStore store(tmp_dir);
+        assert(store.createPlaylist("Jazz"));
+        store.setActivePlaylist("Jazz");
+        TrackInfo t1, t2, t3;
+        t1.path = "/tmp/a.flac"; t1.title = "Track A"; t1.artist = "Artist";
+        t2.path = "/tmp/b.flac"; t2.title = "Track B"; t2.artist = "Artist";
+        t3.path = "/tmp/c.flac"; t3.title = "Track C"; t3.artist = "Artist";
+        store.tracksMut("Jazz") = {t1, t2, t3};
+
+        // Move Track A (index 0) to index 2 -> [B, C, A]
+        assert(store.moveTrack("Jazz", 0, 2));
+        assert(store.tracks("Jazz")[0].title == "Track B");
+        assert(store.tracks("Jazz")[1].title == "Track C");
+        assert(store.tracks("Jazz")[2].title == "Track A");
+
+        // Active index remapping helper
+        assert(PlaylistStore::remapIndexAfterMove(0, 0, 2) == 2);
+        assert(PlaylistStore::remapIndexAfterMove(1, 0, 2) == 0);
+        assert(PlaylistStore::remapIndexAfterMove(2, 0, 2) == 1);
+        assert(PlaylistStore::remapIndexAfterMove(0, 2, 0) == 1);
+        assert(PlaylistStore::remapIndexAfterMove(2, 2, 0) == 0);
+        assert(PlaylistStore::remapIndexAfterMove(-1, 0, 2) == -1);
+
+        store.save();
+
+        AppSettings s;
+        s.volume = 0.75;
+        s.eq_enabled = true;
+        s.eq_preamp = 1.5;
+        s.eq_bands[0] = 4.0;
+        s.eq_preset = "Custom";
+        store.saveSettings(s);
+    }
+
+    {
+        PlaylistStore store2(tmp_dir);
+        assert(store2.activePlaylistName() == "Jazz");
+        assert(store2.tracks("Jazz").size() == 3);
+        assert(store2.tracks("Jazz")[2].title == "Track A");
+
+        AppSettings s2 = store2.loadSettings();
+        assert(std::abs(s2.volume - 0.75) < 1e-3);
+        assert(s2.eq_enabled);
+        assert(std::abs(s2.eq_preamp - 1.5) < 1e-3);
+        assert(std::abs(s2.eq_bands[0] - 4.0) < 1e-3);
+    }
+
+    fs::remove_all(tmp_dir);
+    std::cout << "[PASS] testPlaylistStoreReorderAndPersistence\n";
+}
+
+void testAudioEngineRealSeekWhilePlayingAndPaused() {
+    namespace fs = std::filesystem;
+    std::string wav_path = (fs::temp_directory_path() / "monoflac_seek_test.wav").string();
+    writeTestWavFile(wav_path, 5, 44100);
+
+    AudioEngine engine;
+    engine.setOutputDevice("null");  // Silent pacing sink for deterministic testing
+    assert(engine.load(wav_path, true, 0.0));
+
+    // Wait for playback to start and duration to populate
+    for (int i = 0; i < 40 && engine.duration() <= 0.0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    assert(engine.isPlaying());
+    assert(engine.duration() > 4.5 && engine.duration() < 5.5);
+
+    // Seek forward to 3.0s while playing -> position must jump to >= 2.8s and stay there!
+    engine.seek(3.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    double pos_after_fwd = engine.position();
+    assert(pos_after_fwd >= 2.8 && pos_after_fwd <= 3.8);
+
+    // Seek backward to 1.0s while playing -> position must jump back to ~1.0s!
+    engine.seek(1.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    double pos_after_bwd = engine.position();
+    assert(pos_after_bwd >= 0.8 && pos_after_bwd <= 1.8);
+
+    // Pause, seek to 3.5s, then resume -> must resume near 3.5s, NOT old position!
+    engine.pause();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    assert(engine.isPaused());
+    engine.seek(3.5);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    engine.play();
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    double pos_after_resume = engine.position();
+    assert(pos_after_resume >= 3.3 && pos_after_resume <= 4.3);
+
+    // Rapid pause/resume cycles must NOT drop packets to spurious EOS or deadlock
+    bool spurious_eos = false;
+    engine.setOnEos([&]() { spurious_eos = true; });
+    for (int i = 0; i < 6; ++i) {
+        engine.pause();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(engine.isPaused());
+        engine.play();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(engine.isPlaying());
+    }
+    assert(!spurious_eos);
+
+    // Reloading while playing must increment generation and not fire stale EOS
+    uint64_t g1 = engine.playbackGeneration();
+    assert(engine.load(wav_path, false, 1.0));
+    assert(engine.playbackGeneration() > g1);
+    assert(engine.isPaused());  // Initialized synchronously before worker starts
+    engine.play();
+    assert(engine.isPlaying());
+
+    engine.stop();
+    assert(engine.state() == PlaybackState::Stopped);
+    fs::remove(wav_path);
+    std::cout << "[PASS] testAudioEngineRealSeekWhilePlayingAndPaused\n";
+}
+
+}  // namespace
+
+int main() {
+    testEqualizerBypassAndResponse();
+    testLrcParserAndEmbeddedFallback();
+    testMetadataFormatSpec();
+    testPlaylistStoreReorderAndPersistence();
+    testAudioEngineRealSeekWhilePlayingAndPaused();
+    std::cout << "ALL C++ CORE TESTS PASSED!\n";
+    return 0;
+}

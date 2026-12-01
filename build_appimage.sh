@@ -24,7 +24,7 @@ fi
 cp "${PROJECT_ROOT}/monoflac.desktop" "${APP_DIR}/"
 cp "${PROJECT_ROOT}/monoflac.desktop" "${APP_DIR}/usr/share/applications/"
 cp "${PROJECT_ROOT}/monoflac.svg" "${APP_DIR}/"
-cp "${PROJECT_ROOT}/monoflac.svg" "${APP_DIR}/monoflac.png" || true
+cp "${PROJECT_ROOT}/monoflac.png" "${APP_DIR}/"
 cp "${PROJECT_ROOT}/monoflac.svg" "${APP_DIR}/usr/share/icons/hicolor/scalable/apps/monoflac.svg"
 
 # Create AppRun launcher

@@ -1,287 +1,364 @@
-/* MonoFLAC - Strict Monochrome High-Contrast Theme */
+/* MonoFLAC - Flat Audacious-Style Monochrome Theme */
+/* Crisp, minimal, distraction-free, zero gradients, zero drop shadows */
 
 * {
     transition-property: none;
     transition-duration: 0s;
     outline: none;
-    font-family: sans-serif;
+    box-shadow: none;
+    background-image: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
 
 window, .monoflac-window {
     background-color: #000000;
+    color: #e6e6e6;
+}
+
+/* Top Transport Toolbar */
+.top-bar-deck {
+    background-color: #111111;
+    border-bottom: 1px solid #262626;
+    color: #e6e6e6;
+    padding: 6px 10px;
+}
+
+/* Playlist Tab Strip */
+.tab-strip {
+    background-color: #0b0b0b;
+    border-bottom: 1px solid #222222;
+    padding: 4px 8px 0px 8px;
+}
+
+button.pl-tab {
+    background-color: #121212;
+    color: #888888;
+    border: 1px solid #222222;
+    border-bottom: none;
+    border-radius: 3px 3px 0 0;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+button.pl-tab:hover {
+    background-color: #1a1a1a;
+    color: #cccccc;
+}
+
+button.pl-tab-active {
+    background-color: #000000;
+    color: #ffffff;
+    border: 1px solid #333333;
+    border-bottom: 1px solid #000000;
+    font-weight: 700;
+}
+
+/* Bottom Status Bar */
+.status-bar {
+    background-color: #111111;
+    border-top: 1px solid #262626;
+    color: #cccccc;
+    padding: 5px 10px;
+}
+
+.status-track {
+    font-size: 12px;
+    font-weight: 600;
     color: #ffffff;
 }
 
-headerbar, .titlebar {
+.status-meta {
+    font-family: monospace;
+    font-size: 11px;
+    color: #9a9a9a;
+}
+
+/* Flat Panels */
+.panel-card {
     background-color: #000000;
-    border-bottom: 1px solid #222222;
-    color: #ffffff;
-    padding: 4px;
+    border: none;
+    padding: 0px;
+}
+
+.section-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #777777;
+    padding: 4px 8px;
 }
 
 label {
-    color: #ffffff;
+    color: #e6e6e6;
 }
 
 .dim-label {
+    color: #808080;
+}
+
+.time-label {
+    font-family: monospace;
+    font-size: 11px;
+    color: #b0b0b0;
+}
+
+.vol-label {
+    font-family: monospace;
+    font-size: 11px;
     color: #888888;
 }
 
-.hi-res-badge {
-    background-color: #1a1a1a;
-    color: #ffffff;
-    border: 1px solid #444444;
-    border-radius: 2px;
-    padding: 2px 6px;
-    font-size: 10px;
-    font-weight: bold;
-    font-family: monospace;
-}
-
-.bitperfect-badge {
-    background-color: #ffffff;
-    color: #000000;
-    border: 1px solid #ffffff;
-    border-radius: 2px;
-    padding: 2px 6px;
-    font-size: 10px;
-    font-weight: bold;
-    font-family: monospace;
-}
-
+/* Flat Buttons */
 button {
-    background-color: #111111;
-    color: #ffffff;
-    border: 1px solid #333333;
+    background-color: #181818;
+    color: #e0e0e0;
+    border: 1px solid #2c2c2c;
     border-radius: 2px;
-    padding: 4px 10px;
-    font-weight: bold;
-    transition-property: none;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 500;
 }
 
 button:hover {
-    background-color: #ffffff;
-    color: #000000;
-    border-color: #ffffff;
-}
-
-button:hover label {
-    color: #000000;
+    background-color: #242424;
+    border-color: #444444;
+    color: #ffffff;
 }
 
 button:active {
-    background-color: #cccccc;
-    color: #000000;
+    background-color: #0d0d0d;
+    border-color: #555555;
 }
 
-button:active label {
-    color: #000000;
+button.play-pause-btn {
+    background-color: #222222;
+    border: 1px solid #484848;
+    color: #ffffff;
+    min-width: 34px;
+    font-weight: 700;
 }
 
-button.toggle-active {
-    background-color: #ffffff;
-    color: #000000;
-    border: 1px solid #ffffff;
+button.play-pause-btn:hover {
+    background-color: #303030;
+    border-color: #666666;
 }
 
-button.toggle-active label {
-    color: #000000;
-}
-
-button.toggle-active:hover {
-    background-color: #dddddd;
-    color: #000000;
-    border-color: #ffffff;
-}
-
-button.toggle-active:hover label {
-    color: #000000;
+button.vol-btn {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 1px 5px;
+    font-size: 12px;
+    font-weight: 700;
 }
 
 button.icon-btn {
-    padding: 4px 6px;
-    background-color: #111111;
-    border: 1px solid #282828;
-    border-radius: 2px;
+    padding: 3px 6px;
+    background-color: #161616;
+    border: 1px solid #2a2a2a;
 }
 
 button.icon-btn:hover {
     background-color: #222222;
-    border-color: #555555;
+    border-color: #444444;
 }
 
-button.icon-btn-active {
-    background-color: #1c1c1c;
+button.icon-btn-active,
+button.toggle-active {
+    background-color: #ffffff;
+    color: #000000;
     border: 1px solid #ffffff;
+    font-weight: 700;
 }
 
-button.icon-btn-active:hover {
-    background-color: #282828;
-    border-color: #ffffff;
+button.icon-btn-active:hover,
+button.toggle-active:hover {
+    background-color: #e0e0e0;
+    color: #000000;
 }
 
-button.icon-btn:active,
-button.icon-btn-active:active {
-    background-color: #333333;
+button.dac-btn {
+    background-color: #161616;
+    color: #bdbdbd;
+    border: 1px solid #2b2b2b;
+    padding: 2px 8px;
+    font-family: monospace;
+    font-size: 11px;
 }
 
-button.flat {
-    background-color: transparent;
-    border: none;
-}
-
-button.flat:hover {
-    background-color: #222222;
+button.dac-btn:hover {
+    background-color: #242424;
     color: #ffffff;
 }
 
-/* Menus and Dropdowns */
+/* Equalizer Panel */
+.eq-panel {
+    background-color: #0d0d0d;
+    border-top: 1px solid #262626;
+    padding: 8px 12px;
+}
+
+.eq-band-label {
+    font-family: monospace;
+    font-size: 10px;
+    color: #909090;
+}
+
+.eq-db-label {
+    font-family: monospace;
+    font-size: 10px;
+    color: #cccccc;
+}
+
+/* Dropdown Menus */
 menu {
-    background-color: #111111;
-    border: 1px solid #444444;
+    background-color: #141414;
+    border: 1px solid #333333;
     padding: 4px;
 }
 
 menuitem {
-    background-color: #111111;
-    color: #ffffff;
-    padding: 6px 14px;
-    font-size: 13px;
+    background-color: #141414;
+    color: #e0e0e0;
+    padding: 5px 12px;
+    font-size: 12px;
 }
 
 menuitem:hover {
-    background-color: #ffffff;
-    color: #000000;
+    background-color: #2a2a2a;
+    color: #ffffff;
 }
 
 menuitem:disabled {
-    color: #666666;
-    background-color: #111111;
+    color: #555555;
 }
 
 separator {
-    background-color: #333333;
+    background-color: #262626;
     min-height: 1px;
+    min-width: 1px;
 }
 
 entry {
-    background-color: #111111;
+    background-color: #101010;
     color: #ffffff;
     border: 1px solid #333333;
     border-radius: 2px;
-    padding: 6px;
+    padding: 5px 8px;
 }
 
 entry:focus {
     border-color: #ffffff;
 }
 
-/* TreeView and Lists */
+/* Playlist TreeView (Audacious flat table) */
 treeview, list {
-    background-color: #080808;
-    color: #cccccc;
-    border: 1px solid #222222;
+    background-color: #000000;
+    color: #d8d8d8;
+    border: none;
 }
 
 treeview:selected, list row:selected {
-    background-color: #222222;
+    background-color: #242424;
     color: #ffffff;
-    font-weight: bold;
+    font-weight: 600;
 }
 
 treeview:hover, list row:hover {
-    background-color: #141414;
+    background-color: #121212;
 }
 
 treeview header button {
-    background-color: #000000;
-    color: #888888;
-    border-bottom: 1px solid #222222;
+    background-color: #0f0f0f;
+    color: #808080;
+    border: none;
+    border-bottom: 1px solid #242424;
+    border-right: 1px solid #1a1a1a;
+    border-radius: 0px;
     font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
 }
 
-/* Lyrics Display */
+/* Synced Lyrics Display */
 .lyrics-box {
     background-color: #050505;
-    border: 1px solid #222222;
-    padding: 16px;
+    border-left: 1px solid #222222;
+    padding: 12px;
 }
 
 .lyric-line-inactive {
-    color: #555555;
-    font-size: 14px;
+    color: #666666;
+    font-size: 13px;
     padding: 4px 8px;
 }
 
 .lyric-line-active {
     color: #ffffff;
-    font-size: 16px;
-    font-weight: bold;
+    font-size: 14px;
+    font-weight: 700;
     background-color: #1a1a1a;
-    border-left: 3px solid #ffffff;
-    padding: 6px 8px;
+    border-left: 2px solid #ffffff;
+    padding: 6px 10px;
 }
 
 paned separator {
-    background-color: #1a1a1a;
+    background-color: #242424;
     min-width: 1px;
     min-height: 1px;
 }
 
 combobox button {
-    background-color: #111111;
-    color: #ffffff;
-    border: 1px solid #333333;
-    padding: 3px 8px;
+    background-color: #181818;
+    color: #e6e6e6;
+    border: 1px solid #2e2e2e;
+    border-radius: 2px;
+    padding: 2px 8px;
+    font-size: 12px;
 }
 
-/* Seek Scale / Slider */
+/* Flat Sliders */
 scale trough {
-    background-color: #222222;
+    background-color: #1c1c1c;
+    border: 1px solid #2c2c2c;
     min-height: 4px;
-    border-radius: 0px;
+    min-width: 4px;
+    border-radius: 2px;
 }
 
 scale highlight {
     background-color: #ffffff;
     min-height: 4px;
-    border-radius: 0px;
+    min-width: 4px;
+    border-radius: 2px;
 }
 
 scale slider {
     background-color: #ffffff;
-    border: 1px solid #000000;
-    min-width: 10px;
-    min-height: 10px;
-    border-radius: 0px;
-    margin: -3px;
+    border: 1px solid #444444;
+    min-width: 11px;
+    min-height: 11px;
+    border-radius: 2px;
+    margin: -4px;
+}
+
+scale slider:hover {
+    background-color: #ffffff;
+    border-color: #ffffff;
 }
 
 /* Scrollbars */
 scrollbar {
-    background-color: transparent;
+    background-color: #080808;
 }
 
 scrollbar slider {
-    background-color: #333333;
+    background-color: #2e2e2e;
     min-width: 6px;
-    border-radius: 0px;
+    min-height: 6px;
+    border-radius: 2px;
 }
 
 scrollbar slider:hover {
-    background-color: #666666;
-}
-
-/* Tabs / Notebook */
-notebook tab {
-    background-color: #111111;
-    color: #888888;
-    border: 1px solid #222222;
-    padding: 6px 12px;
-}
-
-notebook tab:checked {
-    background-color: #000000;
-    color: #ffffff;
-    border-bottom: 2px solid #ffffff;
+    background-color: #555555;
 }

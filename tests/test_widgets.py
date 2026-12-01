@@ -7,6 +7,7 @@ from monoflac.core.lyrics_parser import LyricLine
 from monoflac.core.playlist_manager import TrackInfo
 from monoflac.ui.lyrics_view import LyricsView
 from monoflac.ui.playlist_view import PlaylistView
+from monoflac.ui.eq_panel import EQPanel
 
 class TestWidgets(unittest.TestCase):
     def test_lyrics_view_set_and_sync(self):
@@ -39,10 +40,13 @@ class TestWidgets(unittest.TestCase):
         ]
         view.set_tracks(tracks)
         self.assertEqual(len(view.list_store), 2)
-        # Verify columns exist: #, Title, Artist, Time, Bitrate, Size, Quality
-        self.assertEqual(view.list_store[0][4], "1777 kbps")
-        self.assertEqual(view.list_store[0][5], "38.1 MB")
+        # Verify clean 4-column layout: #, Title, Artist, Time
+        self.assertEqual(view.list_store[0][0], "01")
+        self.assertEqual(view.list_store[0][1], "Song 1")
+        self.assertEqual(view.list_store[0][2], "Artist 1")
+        self.assertEqual(view.list_store[0][3], "03:00")
         view.set_active_track_index(1)
+        self.assertEqual(view.list_store[1][0], "▶")
         self.assertEqual(view.get_selected_track_index(), 1)
 
     def test_playlist_view_drag_reorder_and_move_track(self):
@@ -84,6 +88,35 @@ class TestWidgets(unittest.TestCase):
         # Calling _on_drag_data_received with GTK_TREE_MODEL_ROW should NOT call context.finish()
         view._on_drag_data_received(view.tree_view, context, 0, 0, data, 0, 1000)
         context.finish.assert_not_called()
+
+    def test_eq_panel_controls_and_reset(self):
+        enabled_events = []
+        band_events = []
+        preamp_events = []
+        reset_events = []
+
+        panel = EQPanel(
+            on_enabled_changed=lambda en: enabled_events.append(en),
+            on_band_changed=lambda i, g: band_events.append((i, g)),
+            on_preamp_changed=lambda p: preamp_events.append(p),
+            on_reset=lambda: reset_events.append(True),
+        )
+        self.assertEqual(len(panel.band_scales), 10)
+        panel.btn_enable.clicked()
+        self.assertEqual(enabled_events, [True])
+
+        panel.band_scales[0].set_value(6.0)
+        self.assertIn((0, 6.0), band_events)
+        self.assertEqual(panel.get_preset_name(), "Custom")
+
+        panel.preamp_scale.set_value(3.0)
+        self.assertIn(3.0, preamp_events)
+
+        panel.btn_reset.clicked()
+        self.assertEqual(reset_events, [True])
+        self.assertEqual(panel.get_preset_name(), "Flat")
+        self.assertEqual(panel.band_scales[0].get_value(), 0.0)
+        self.assertEqual(panel.preamp_scale.get_value(), 0.0)
 
 if __name__ == "__main__":
     unittest.main()

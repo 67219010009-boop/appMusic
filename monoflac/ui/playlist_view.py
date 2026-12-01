@@ -4,25 +4,24 @@ import gi
 
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, Pango
-from monoflac.core.playlist_manager import (
-    TrackInfo,
-    parse_uri_list,
-    format_file_size,
-    format_bitrate,
-)
+from monoflac.core.playlist_manager import TrackInfo, parse_uri_list
+
 
 def format_seconds(seconds: float) -> str:
-    total_sec = int(round(seconds))
+    total_sec = int(round(max(0.0, seconds)))
     mins = total_sec // 60
     secs = total_sec % 60
     return f"{mins:02d}:{secs:02d}"
 
+
 class PlaylistView(Gtk.Box):
     """
-    Displays the current playlist in a crisp TreeView and supports Drag-and-Drop
-    reordering of queue as well as external drops from Linux file managers.
-    Includes dedicated columns for Duration, Bitrate (kbps), File Size (MB), and Format.
+    Minimalist Audacious-style playlist table displaying only:
+    #, Title, Artist, and Time.
+    Supports drag-and-drop internal reordering, external file/folder drops,
+    and Delete key removal.
     """
+
     def __init__(
         self,
         on_track_activated: Optional[Callable[[int], None]] = None,
@@ -31,7 +30,7 @@ class PlaylistView(Gtk.Box):
         on_tracks_reordered: Optional[Callable[[List[TrackInfo]], None]] = None,
         on_track_reordered: Optional[Callable[[List[int]], None]] = None,
     ):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.on_track_activated = on_track_activated
         self.on_files_dropped = on_files_dropped
         self.on_remove_track = on_remove_track
@@ -40,10 +39,11 @@ class PlaylistView(Gtk.Box):
         )
         self.on_track_reordered = on_track_reordered
         self.tracks: List[TrackInfo] = []
+        self._active_index: int = -1
         self._is_updating: bool = False
 
-        # Store: 0: num, 1: title, 2: artist, 3: duration, 4: bitrate, 5: size, 6: format, 7: index
-        self.list_store = Gtk.ListStore(str, str, str, str, str, str, str, int)
+        # Store: 0: num/indicator, 1: title, 2: artist, 3: duration, 4: track_index
+        self.list_store = Gtk.ListStore(str, str, str, str, int)
 
         self.tree_view = Gtk.TreeView(model=self.list_store)
         self.tree_view.set_headers_visible(True)
@@ -63,21 +63,21 @@ class PlaylistView(Gtk.Box):
 
     def _build_columns(self) -> None:
         columns_def = [
-            ("#", 0, 40, False),
-            ("Title", 1, 180, True),
-            ("Artist", 2, 130, False),
-            ("Time", 3, 60, False),
-            ("Bitrate", 4, 90, False),
-            ("Size", 5, 80, False),
-            ("Format / Quality", 6, 200, True),
+            ("#", 0, 42, False, 0.5),
+            ("Title", 1, 240, True, 0.0),
+            ("Artist", 2, 160, True, 0.0),
+            ("Time", 3, 64, False, 1.0),
         ]
 
-        for title, col_idx, min_width, can_expand in columns_def:
+        for title, col_idx, min_width, can_expand, xalign in columns_def:
             renderer = Gtk.CellRendererText()
             renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
-            if col_idx in (0, 3, 4, 5, 6):
+            renderer.set_property("xalign", xalign)
+            if col_idx in (0, 3):
                 renderer.set_property("family", "monospace")
                 renderer.set_property("foreground", "#888888")
+            elif col_idx == 2:
+                renderer.set_property("foreground", "#b8b8b8")
             else:
                 renderer.set_property("foreground", "#ffffff")
 
@@ -89,31 +89,42 @@ class PlaylistView(Gtk.Box):
             self.tree_view.append_column(column)
 
     def _setup_drag_and_drop(self) -> None:
-        # Enable native internal row drag reordering
         self.tree_view.set_reorderable(True)
-        # Enable external files drag-and-drop
         self.tree_view.drag_dest_add_uri_targets()
         self.tree_view.connect("drag-data-received", self._on_drag_data_received)
         self.list_store.connect("row-deleted", self._on_row_deleted)
+
+    def _refresh_row_numbers(self) -> None:
+        for i in range(len(self.list_store)):
+            it = self.list_store.get_iter(Gtk.TreePath.new_from_indices([i]))
+            marker = "▶" if i == self._active_index else f"{i + 1:02d}"
+            self.list_store.set_value(it, 0, marker)
+            self.list_store.set_value(it, 4, i)
 
     def _on_row_deleted(self, model, path) -> None:
         if self._is_updating or len(self.list_store) == 0:
             return
 
-        # Re-sync track order from model
         new_tracks = []
         for i in range(len(self.list_store)):
             it = self.list_store.get_iter(Gtk.TreePath.new_from_indices([i]))
-            orig_idx = self.list_store.get_value(it, 7)
+            orig_idx = self.list_store.get_value(it, 4)
             if 0 <= orig_idx < len(self.tracks):
                 new_tracks.append(self.tracks[orig_idx])
 
         if len(new_tracks) == len(self.tracks):
+            playing_track = (
+                self.tracks[self._active_index]
+                if 0 <= self._active_index < len(self.tracks)
+                else None
+            )
             self.tracks = new_tracks
-            for i in range(len(self.list_store)):
-                it = self.list_store.get_iter(Gtk.TreePath.new_from_indices([i]))
-                self.list_store.set_value(it, 0, f"{i + 1:02d}")
-                self.list_store.set_value(it, 7, i)
+            if playing_track is not None:
+                self._active_index = next(
+                    (idx for idx, t in enumerate(self.tracks) if t is playing_track),
+                    -1,
+                )
+            self._refresh_row_numbers()
 
             if self.on_tracks_reordered:
                 self.on_tracks_reordered(self.tracks)
@@ -124,7 +135,6 @@ class PlaylistView(Gtk.Box):
         self, widget, context, x, y, data, info, time
     ) -> None:
         target_name = data.get_target().name()
-        # If this is internal row DnD, do NOT call context.finish() - let GTK handle row movement
         if target_name not in ("text/uri-list", "STRING", "UTF8_STRING", "text/plain"):
             return
 
@@ -145,7 +155,6 @@ class PlaylistView(Gtk.Box):
         context.finish(False, False, time)
 
     def move_track(self, src_index: int, dest_index: int) -> bool:
-        """Programmatically move a track from src_index to dest_index and update view."""
         if not (0 <= src_index < len(self.tracks)):
             return False
         if not (0 <= dest_index < len(self.tracks)):
@@ -168,7 +177,7 @@ class PlaylistView(Gtk.Box):
     def _on_row_activated(self, tree: Gtk.TreeView, path: Gtk.TreePath, column: Gtk.TreeViewColumn) -> None:
         model_iter = self.list_store.get_iter(path)
         if model_iter:
-            track_idx = self.list_store.get_value(model_iter, 7)
+            track_idx = self.list_store.get_value(model_iter, 4)
             if self.on_track_activated:
                 self.on_track_activated(track_idx)
 
@@ -184,26 +193,28 @@ class PlaylistView(Gtk.Box):
         self._is_updating = True
         try:
             self.tracks = list(tracks)
+            self._active_index = -1
             self.list_store.clear()
             for idx, t in enumerate(tracks):
-                dur_str = format_seconds(t.duration)
-                badge_str = t.format_badge()
-                bitrate_str = format_bitrate(t.bitrate)
-                size_str = format_file_size(t.file_size)
+                dur_str = format_seconds(t.duration) if t.duration > 0 else "--:--"
                 self.list_store.append([
                     f"{idx + 1:02d}",
                     t.title,
                     t.artist,
                     dur_str,
-                    bitrate_str,
-                    size_str,
-                    badge_str,
-                    idx
+                    idx,
                 ])
         finally:
             self._is_updating = False
 
+    def update_track_duration(self, index: int, duration_sec: float) -> None:
+        if 0 <= index < len(self.list_store) and duration_sec > 0:
+            it = self.list_store.get_iter(Gtk.TreePath.new_from_indices([index]))
+            self.list_store.set_value(it, 3, format_seconds(duration_sec))
+
     def set_active_track_index(self, index: int) -> None:
+        self._active_index = index
+        self._refresh_row_numbers()
         if 0 <= index < len(self.list_store):
             path = Gtk.TreePath.new_from_indices([index])
             self.tree_view.get_selection().select_path(path)
@@ -212,5 +223,5 @@ class PlaylistView(Gtk.Box):
     def get_selected_track_index(self) -> Optional[int]:
         model, model_iter = self.tree_view.get_selection().get_selected()
         if model_iter:
-            return model.get_value(model_iter, 7)
+            return model.get_value(model_iter, 4)
         return None

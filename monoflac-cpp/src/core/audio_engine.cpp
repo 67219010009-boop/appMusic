@@ -1,0 +1,762 @@
+#include "core/audio_engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <map>
+#include <regex>
+
+#include <alsa/asoundlib.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+}
+
+namespace monoflac {
+
+namespace {
+
+std::string toLowerStr(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool openAlsaPcm(
+    snd_pcm_t** handle,
+    const std::string& device,
+    unsigned int& sample_rate,
+    unsigned int channels,
+    snd_pcm_format_t& chosen_format) {
+    int err = snd_pcm_open(handle, device.c_str(), SND_PCM_STREAM_PLAYBACK, 0);
+    if (err < 0) {
+        *handle = nullptr;
+        return false;
+    }
+
+    const snd_pcm_format_t formats[] = {
+        SND_PCM_FORMAT_FLOAT_LE,
+        SND_PCM_FORMAT_S32_LE,
+        SND_PCM_FORMAT_S16_LE,
+    };
+
+    snd_pcm_hw_params_t* hw = nullptr;
+    snd_pcm_hw_params_alloca(&hw);
+
+    bool configured = false;
+    for (snd_pcm_format_t fmt : formats) {
+        if (snd_pcm_hw_params_any(*handle, hw) < 0) continue;
+        if (snd_pcm_hw_params_set_access(*handle, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) continue;
+        if (snd_pcm_hw_params_set_format(*handle, hw, fmt) < 0) continue;
+        if (snd_pcm_hw_params_set_channels(*handle, hw, channels) < 0) continue;
+
+        unsigned int rate = sample_rate;
+        if (snd_pcm_hw_params_set_rate_near(*handle, hw, &rate, nullptr) < 0) continue;
+
+        unsigned int buffer_time = 120000;
+        unsigned int period_time = 20000;
+        snd_pcm_hw_params_set_buffer_time_near(*handle, hw, &buffer_time, nullptr);
+        snd_pcm_hw_params_set_period_time_near(*handle, hw, &period_time, nullptr);
+
+        if (snd_pcm_hw_params(*handle, hw) == 0) {
+            sample_rate = rate;
+            chosen_format = fmt;
+            configured = true;
+            break;
+        }
+    }
+
+    if (!configured) {
+        snd_pcm_close(*handle);
+        *handle = nullptr;
+        return false;
+    }
+
+    snd_pcm_prepare(*handle);
+    return true;
+}
+
+bool writeAlsaFramesChunked(
+    snd_pcm_t* pcm,
+    const float* interleaved_f32,
+    size_t num_frames,
+    int channels,
+    snd_pcm_format_t format,
+    std::vector<int32_t>& s32_buf,
+    std::vector<int16_t>& s16_buf,
+    const std::atomic<bool>& interrupt1,
+    const std::atomic<bool>& interrupt2,
+    const std::atomic<bool>& interrupt3) {
+    const size_t total_samples = num_frames * static_cast<size_t>(channels);
+    const void* data_ptr = nullptr;
+    size_t frame_bytes = 0;
+
+    if (format == SND_PCM_FORMAT_FLOAT_LE) {
+        data_ptr = interleaved_f32;
+        frame_bytes = static_cast<size_t>(channels) * sizeof(float);
+    } else if (format == SND_PCM_FORMAT_S32_LE) {
+        s32_buf.resize(total_samples);
+        for (size_t i = 0; i < total_samples; ++i) {
+            long long scaled = std::llround(static_cast<double>(interleaved_f32[i]) * 2147483648.0);
+            s32_buf[i] = static_cast<int32_t>(
+                std::clamp(scaled, static_cast<long long>(INT32_MIN), static_cast<long long>(INT32_MAX)));
+        }
+        data_ptr = s32_buf.data();
+        frame_bytes = static_cast<size_t>(channels) * sizeof(int32_t);
+    } else {
+        s16_buf.resize(total_samples);
+        for (size_t i = 0; i < total_samples; ++i) {
+            long long scaled = std::llround(static_cast<double>(interleaved_f32[i]) * 32768.0);
+            s16_buf[i] = static_cast<int16_t>(
+                std::clamp(scaled, static_cast<long long>(INT16_MIN), static_cast<long long>(INT16_MAX)));
+        }
+        data_ptr = s16_buf.data();
+        frame_bytes = static_cast<size_t>(channels) * sizeof(int16_t);
+    }
+
+    const auto* byte_ptr = static_cast<const uint8_t*>(data_ptr);
+    size_t remaining = num_frames;
+    constexpr size_t kMaxSubChunk = 1024;  // ~23ms at 44.1kHz -> instant seek/pause response
+
+    while (remaining > 0) {
+        if (interrupt1.load() || interrupt2.load() || interrupt3.load()) {
+            return true;
+        }
+        size_t chunk = std::min(remaining, kMaxSubChunk);
+        snd_pcm_sframes_t written = snd_pcm_writei(pcm, byte_ptr, chunk);
+        if (written < 0) {
+            int rec = snd_pcm_recover(pcm, static_cast<int>(written), 1);
+            if (rec < 0) {
+                return false;
+            }
+            continue;
+        }
+        remaining -= static_cast<size_t>(written);
+        byte_ptr += static_cast<size_t>(written) * frame_bytes;
+    }
+    return true;
+}
+
+bool performFfmpegSeek(
+    AVFormatContext* fmt_ctx,
+    AVCodecContext* codec_ctx,
+    SwrContext* swr_ctx,
+    AVStream* stream,
+    int audio_idx,
+    double target_sec) {
+    const double tb = av_q2d(stream->time_base);
+    int ret = -1;
+
+    if (tb > 0.0) {
+        const int64_t stream_start =
+            (stream->start_time != AV_NOPTS_VALUE) ? stream->start_time : 0;
+        const int64_t ts = stream_start + static_cast<int64_t>(target_sec / tb);
+        ret = avformat_seek_file(fmt_ctx, audio_idx, INT64_MIN, ts, ts, 0);
+        if (ret < 0) {
+            ret = av_seek_frame(fmt_ctx, audio_idx, ts, AVSEEK_FLAG_BACKWARD);
+        }
+    }
+
+    if (ret < 0) {
+        const int64_t global_ts = static_cast<int64_t>(target_sec * AV_TIME_BASE);
+        ret = avformat_seek_file(fmt_ctx, -1, INT64_MIN, global_ts, global_ts, 0);
+        if (ret < 0) {
+            ret = av_seek_frame(fmt_ctx, -1, global_ts, AVSEEK_FLAG_BACKWARD);
+        }
+    }
+
+    avcodec_flush_buffers(codec_ctx);
+    if (swr_ctx) {
+        swr_init(swr_ctx);
+    }
+    return ret >= 0;
+}
+
+}  // namespace
+
+std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
+    std::vector<AudioDeviceInfo> devices;
+    devices.push_back({"default", "System Default (PipeWire / Auto)", false, true});
+
+    std::map<int, std::string> card_names;
+    {
+        std::ifstream f("/proc/asound/cards");
+        std::string line;
+        static const std::regex kCardRe(R"(\s*(\d+)\s+\[([^\]]+)\]:\s+(.*))");
+        while (std::getline(f, line)) {
+            std::smatch m;
+            if (std::regex_match(line, m, kCardRe)) {
+                card_names[std::stoi(m[1].str())] = m[3].str();
+            }
+        }
+    }
+
+    {
+        std::ifstream f("/proc/asound/pcm");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find("playback") == std::string::npos) continue;
+            auto colon1 = line.find(':');
+            if (colon1 == std::string::npos) continue;
+            std::string card_dev = line.substr(0, colon1);
+            auto colon2 = line.find(':', colon1 + 1);
+            std::string dev_name = (colon2 != std::string::npos)
+                ? line.substr(colon1 + 1, colon2 - colon1 - 1)
+                : line.substr(colon1 + 1);
+
+            auto dash = card_dev.find('-');
+            if (dash == std::string::npos) continue;
+            try {
+                int c = std::stoi(card_dev.substr(0, dash));
+                int d = std::stoi(card_dev.substr(dash + 1));
+                std::string card_desc = card_names.count(c) ? card_names[c] : ("Card " + std::to_string(c));
+                std::string low = toLowerStr(card_desc + " " + dev_name);
+                bool is_dac = false;
+                for (const char* kw : {"dac", "usb-audio", "usb audio", "hifi", "dragonfly", "topping", "fiio", "schiit", "ifi", "chord"}) {
+                    if (low.find(kw) != std::string::npos) {
+                        is_dac = true;
+                        break;
+                    }
+                }
+                std::string prefix = is_dac ? "[DAC] " : "[ALSA] ";
+                devices.push_back({
+                    "hw:" + std::to_string(c) + "," + std::to_string(d),
+                    prefix + dev_name + " (" + card_desc + ")",
+                    is_dac,
+                    false
+                });
+            } catch (...) {
+            }
+        }
+    }
+
+    return devices;
+}
+
+AudioEngine::AudioEngine() = default;
+
+AudioEngine::~AudioEngine() {
+    stop();
+}
+
+void AudioEngine::setOnEos(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    on_eos_ = std::move(cb);
+}
+
+void AudioEngine::setOnStateChanged(std::function<void(PlaybackState)> cb) {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    on_state_changed_ = std::move(cb);
+}
+
+void AudioEngine::setOnError(std::function<void(const std::string&)> cb) {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    on_error_ = std::move(cb);
+}
+
+void AudioEngine::setOnOutputFallback(std::function<void(const std::string&)> cb) {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    on_output_fallback_ = std::move(cb);
+}
+
+void AudioEngine::notifyState(PlaybackState st) {
+    state_.store(st);
+    std::function<void(PlaybackState)> cb;
+    {
+        std::lock_guard<std::mutex> lock(cb_mutex_);
+        cb = on_state_changed_;
+    }
+    if (cb) cb(st);
+}
+
+void AudioEngine::notifyError(const std::string& msg) {
+    std::function<void(const std::string&)> cb;
+    {
+        std::lock_guard<std::mutex> lock(cb_mutex_);
+        cb = on_error_;
+    }
+    if (cb) cb(msg);
+}
+
+void AudioEngine::notifyOutputFallback(const std::string& dev) {
+    std::function<void(const std::string&)> cb;
+    {
+        std::lock_guard<std::mutex> lock(cb_mutex_);
+        cb = on_output_fallback_;
+    }
+    if (cb) cb(dev);
+}
+
+void AudioEngine::stopThread() {
+    playback_gen_.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        stop_requested_.store(true);
+        pause_requested_.store(false);
+    }
+    pause_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        stop_requested_.store(false);
+        worker_active_ = false;
+    }
+}
+
+bool AudioEngine::load(const std::string& file_path, bool auto_play, double start_sec) {
+    stopThread();
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        current_file_ = file_path;
+    }
+    const uint64_t gen = playback_gen_.fetch_add(1) + 1;
+    position_sec_.store(std::max(0.0, start_sec));
+    duration_sec_.store(0.0);
+    eq_.resetFilterState();
+
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        pause_requested_.store(!auto_play);
+        seek_requested_.store(false);
+        worker_active_ = true;
+    }
+    notifyState(auto_play ? PlaybackState::Playing : PlaybackState::Paused);
+
+    std::string dev = outputDevice();
+    worker_ = std::thread(&AudioEngine::playbackLoop, this, gen, file_path, std::max(0.0, start_sec), dev);
+    return true;
+}
+
+void AudioEngine::play() {
+    bool transitioned = false;
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        if (worker_active_ && state_.load() == PlaybackState::Paused) {
+            pause_requested_.store(false);
+            transitioned = true;
+        }
+    }
+    if (transitioned) {
+        pause_cv_.notify_all();
+        notifyState(PlaybackState::Playing);
+    }
+}
+
+void AudioEngine::pause() {
+    bool transitioned = false;
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        if (worker_active_ && state_.load() == PlaybackState::Playing) {
+            pause_requested_.store(true);
+            transitioned = true;
+        }
+    }
+    if (transitioned) {
+        pause_cv_.notify_all();
+        notifyState(PlaybackState::Paused);
+    }
+}
+
+void AudioEngine::stop() {
+    stopThread();
+    position_sec_.store(0.0);
+    notifyState(PlaybackState::Stopped);
+}
+
+void AudioEngine::seek(double position_sec) {
+    double clamped = std::max(0.0, position_sec);
+    double dur = duration_sec_.load();
+    if (dur > 0.0) clamped = std::min(clamped, dur);
+    {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        if (!worker_active_) return;
+        seek_target_sec_.store(clamped);
+        seek_requested_.store(true);
+        position_sec_.store(clamped);
+    }
+    pause_cv_.notify_all();
+}
+
+void AudioEngine::setVolume(double volume) {
+    volume_.store(std::clamp(volume, 0.0, 1.0));
+}
+
+void AudioEngine::setOutputDevice(const std::string& device) {
+    double cur_pos = position();
+    bool was_playing = isPlaying();
+    std::string file_copy;
+    {
+        std::lock_guard<std::mutex> lock(device_mutex_);
+        output_device_ = device.empty() ? "default" : device;
+        file_copy = current_file_;
+    }
+    if (!file_copy.empty() && state_.load() != PlaybackState::Stopped) {
+        load(file_copy, was_playing, cur_pos);
+    }
+}
+
+std::string AudioEngine::outputDevice() const {
+    std::lock_guard<std::mutex> lock(device_mutex_);
+    return output_device_;
+}
+
+void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start_sec, std::string device) {
+    AVFormatContext* fmt_ctx = nullptr;
+    AVCodecContext* codec_ctx = nullptr;
+    SwrContext* swr_ctx = nullptr;
+    AVPacket* pkt = nullptr;
+    AVFrame* frame = nullptr;
+    snd_pcm_t* pcm = nullptr;
+    const bool use_null_sink = (device == "null");
+
+    auto finishStopped = [&](bool fire_eos) {
+        bool is_current = false;
+        {
+            std::lock_guard<std::mutex> lock(pause_mutex_);
+            is_current = (gen == playback_gen_.load());
+            if (is_current) {
+                worker_active_ = false;
+            }
+        }
+        if (is_current) {
+            notifyState(PlaybackState::Stopped);
+            if (fire_eos) {
+                std::function<void()> eos_cb;
+                {
+                    std::lock_guard<std::mutex> lock(cb_mutex_);
+                    eos_cb = on_eos_;
+                }
+                if (eos_cb) eos_cb();
+            }
+        }
+    };
+
+    auto cleanup = [&]() {
+        if (pcm) {
+            if (stop_requested_.load()) {
+                snd_pcm_drop(pcm);
+            } else {
+                snd_pcm_drain(pcm);
+            }
+            snd_pcm_close(pcm);
+            pcm = nullptr;
+        }
+        if (swr_ctx) swr_free(&swr_ctx);
+        if (frame) av_frame_free(&frame);
+        if (pkt) av_packet_free(&pkt);
+        if (codec_ctx) avcodec_free_context(&codec_ctx);
+        if (fmt_ctx) avformat_close_input(&fmt_ctx);
+    };
+
+    if (avformat_open_input(&fmt_ctx, file_path.c_str(), nullptr, nullptr) < 0) {
+        notifyError("Cannot open file: " + file_path);
+        finishStopped(false);
+        return;
+    }
+
+    if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
+        cleanup();
+        notifyError("Cannot read audio stream info");
+        finishStopped(false);
+        return;
+    }
+
+    int audio_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    if (audio_idx < 0) {
+        cleanup();
+        notifyError("No audio stream found");
+        finishStopped(false);
+        return;
+    }
+
+    AVStream* stream = fmt_ctx->streams[audio_idx];
+    const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!codec) {
+        cleanup();
+        notifyError("Unsupported audio codec");
+        finishStopped(false);
+        return;
+    }
+
+    codec_ctx = avcodec_alloc_context3(codec);
+    if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0 ||
+        avcodec_open2(codec_ctx, codec, nullptr) < 0) {
+        cleanup();
+        notifyError("Failed to initialize audio decoder");
+        finishStopped(false);
+        return;
+    }
+
+    double dur = 0.0;
+    if (fmt_ctx->duration > 0) {
+        dur = static_cast<double>(fmt_ctx->duration) / AV_TIME_BASE;
+    } else if (stream->duration > 0) {
+        dur = stream->duration * av_q2d(stream->time_base);
+    }
+    duration_sec_.store(dur);
+
+    const int src_rate = codec_ctx->sample_rate > 0 ? codec_ctx->sample_rate : 44100;
+    const int out_channels = codec_ctx->ch_layout.nb_channels > 0 ? codec_ctx->ch_layout.nb_channels : 2;
+    unsigned int out_rate = static_cast<unsigned int>(src_rate);
+    snd_pcm_format_t alsa_fmt = SND_PCM_FORMAT_FLOAT_LE;
+
+    if (!use_null_sink) {
+        if (!openAlsaPcm(&pcm, device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
+            if (device != "default") {
+                out_rate = static_cast<unsigned int>(src_rate);
+                if (!openAlsaPcm(&pcm, "default", out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
+                    cleanup();
+                    notifyError("Failed to open audio output");
+                    finishStopped(false);
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(device_mutex_);
+                    output_device_ = "default";
+                }
+                notifyOutputFallback("default");
+            } else {
+                cleanup();
+                notifyError("Failed to open PipeWire/ALSA audio output");
+                finishStopped(false);
+                return;
+            }
+        }
+    }
+
+    AVChannelLayout out_layout{};
+    if (codec_ctx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&out_layout, &codec_ctx->ch_layout);
+    } else {
+        av_channel_layout_default(&out_layout, out_channels);
+    }
+
+    if (swr_alloc_set_opts2(
+            &swr_ctx,
+            &out_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(out_rate),
+            &out_layout, codec_ctx->sample_fmt, src_rate,
+            0, nullptr) < 0 || swr_init(swr_ctx) < 0) {
+        av_channel_layout_uninit(&out_layout);
+        cleanup();
+        notifyError("Failed to initialize audio converter");
+        finishStopped(false);
+        return;
+    }
+    av_channel_layout_uninit(&out_layout);
+
+    double current_pos_sec = 0.0;
+    double discard_until_sec = -1.0;
+
+    if (start_sec > 0.0) {
+        performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, start_sec);
+        current_pos_sec = start_sec;
+        discard_until_sec = start_sec;
+        position_sec_.store(start_sec);
+    }
+
+    pkt = av_packet_alloc();
+    frame = av_frame_alloc();
+
+    std::vector<float> pcm_buf;
+    std::vector<int32_t> s32_buf;
+    std::vector<int16_t> s16_buf;
+
+    const double tb = av_q2d(stream->time_base);
+    const int64_t stream_start = (stream->start_time != AV_NOPTS_VALUE) ? stream->start_time : 0;
+
+    bool reached_eof = false;
+    bool has_pending_pkt = false;
+
+    auto drainDecodedFrames = [&]() -> bool {
+        while (!stop_requested_.load() && !seek_requested_.load() && !pause_requested_.load()) {
+            int dec_ret = avcodec_receive_frame(codec_ctx, frame);
+            if (dec_ret == AVERROR(EAGAIN) || dec_ret == AVERROR_EOF) {
+                return true;
+            }
+            if (dec_ret < 0) {
+                return true;
+            }
+
+            double frame_pos = current_pos_sec;
+            if (frame->best_effort_timestamp != AV_NOPTS_VALUE && tb > 0.0) {
+                double ts_sec = (frame->best_effort_timestamp - stream_start) * tb;
+                if (ts_sec >= 0.0) frame_pos = ts_sec;
+            }
+
+            double frame_dur = (src_rate > 0)
+                ? (static_cast<double>(frame->nb_samples) / static_cast<double>(src_rate))
+                : 0.0;
+
+            if (discard_until_sec >= 0.0) {
+                if (frame_pos + frame_dur < discard_until_sec - 0.04) {
+                    current_pos_sec = frame_pos + frame_dur;
+                    continue;
+                }
+                discard_until_sec = -1.0;
+            }
+
+            current_pos_sec = frame_pos;
+            if (!seek_requested_.load()) {
+                position_sec_.store(current_pos_sec);
+            }
+
+            int max_out_samples = av_rescale_rnd(
+                swr_get_delay(swr_ctx, src_rate) + frame->nb_samples,
+                static_cast<int64_t>(out_rate),
+                src_rate,
+                AV_ROUND_UP);
+            if (max_out_samples <= 0) continue;
+
+            pcm_buf.resize(static_cast<size_t>(max_out_samples * out_channels));
+            uint8_t* out_planes[1] = {reinterpret_cast<uint8_t*>(pcm_buf.data())};
+
+            int converted = swr_convert(
+                swr_ctx,
+                out_planes,
+                max_out_samples,
+                const_cast<const uint8_t**>(frame->extended_data),
+                frame->nb_samples);
+
+            if (converted > 0) {
+                const size_t n_frames = static_cast<size_t>(converted);
+
+                // 1. Apply 10-band EQ only if enabled (true bit-perfect bypass when OFF!)
+                eq_.processInterleaved(pcm_buf.data(), n_frames, static_cast<int>(out_rate), out_channels);
+
+                // 2. Apply single-stage volume only if < 1.0 (unity gain = zero sample alteration!)
+                const float vol = static_cast<float>(volume_.load());
+                if (vol < 0.9999f) {
+                    const size_t n_samples = n_frames * static_cast<size_t>(out_channels);
+                    for (size_t i = 0; i < n_samples; ++i) {
+                        pcm_buf[i] *= vol;
+                    }
+                }
+
+                // 3. Write clean PCM frames to ALSA / PipeWire (or paced null sink for tests)
+                if (use_null_sink) {
+                    auto ms = static_cast<int>(std::llround((1000.0 * n_frames) / out_rate));
+                    if (ms > 0) {
+                        std::unique_lock<std::mutex> lock(pause_mutex_);
+                        pause_cv_.wait_for(lock, std::chrono::milliseconds(ms), [&]() {
+                            return stop_requested_.load() || pause_requested_.load() || seek_requested_.load();
+                        });
+                    }
+                } else {
+                    if (!writeAlsaFramesChunked(
+                            pcm, pcm_buf.data(), n_frames, out_channels, alsa_fmt, s32_buf, s16_buf,
+                            stop_requested_, pause_requested_, seek_requested_)) {
+                        stop_requested_.store(true);
+                        return false;
+                    }
+                }
+
+                current_pos_sec += static_cast<double>(n_frames) / static_cast<double>(out_rate);
+                if (!seek_requested_.load()) {
+                    position_sec_.store(current_pos_sec);
+                }
+            }
+        }
+        return !stop_requested_.load();
+    };
+
+    while (!stop_requested_.load()) {
+        // Handle pending seek FIRST (works cleanly whether playing OR paused!)
+        bool do_seek = false;
+        double seek_target = 0.0;
+        {
+            std::lock_guard<std::mutex> lock(pause_mutex_);
+            if (seek_requested_.exchange(false)) {
+                do_seek = true;
+                seek_target = seek_target_sec_.load();
+            }
+        }
+        if (do_seek) {
+            if (has_pending_pkt) {
+                av_packet_unref(pkt);
+                has_pending_pkt = false;
+            }
+            performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, seek_target);
+            if (pcm) {
+                snd_pcm_drop(pcm);
+                snd_pcm_prepare(pcm);
+            }
+            eq_.resetFilterState();
+            current_pos_sec = seek_target;
+            discard_until_sec = seek_target;
+            reached_eof = false;
+            position_sec_.store(seek_target);
+        }
+
+        // Handle pause cleanly under pause_mutex_ (zero lost wakeups)
+        if (pause_requested_.load()) {
+            if (pcm) snd_pcm_drop(pcm);
+            {
+                std::unique_lock<std::mutex> lock(pause_mutex_);
+                pause_cv_.wait(lock, [&]() {
+                    return stop_requested_.load() || !pause_requested_.load() || seek_requested_.load();
+                });
+            }
+            if (stop_requested_.load()) break;
+            if (seek_requested_.load()) continue;
+            if (pcm) snd_pcm_prepare(pcm);
+        }
+
+        // Always drain any buffered frames in decoder first (prevents EAGAIN drop loop after pause)
+        if (!drainDecodedFrames()) break;
+        if (stop_requested_.load() || seek_requested_.load() || pause_requested_.load()) continue;
+
+        if (!has_pending_pkt) {
+            int read_ret = av_read_frame(fmt_ctx, pkt);
+            if (read_ret < 0) {
+                if (read_ret == AVERROR_EOF) {
+                    avcodec_send_packet(codec_ctx, nullptr);
+                    reached_eof = true;
+                    if (!drainDecodedFrames()) break;
+                    if (!seek_requested_.load() && !pause_requested_.load()) {
+                        break;
+                    }
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if (pkt->stream_index != audio_idx) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            has_pending_pkt = true;
+        }
+
+        int send_ret = avcodec_send_packet(codec_ctx, pkt);
+        if (send_ret == AVERROR(EAGAIN)) {
+            // Decoder buffer full: drain frames first, keep pkt for next iteration
+            if (!drainDecodedFrames()) break;
+            continue;
+        } else {
+            av_packet_unref(pkt);
+            has_pending_pkt = false;
+            if (send_ret < 0) continue;
+        }
+
+        if (!drainDecodedFrames()) break;
+    }
+
+    if (has_pending_pkt) {
+        av_packet_unref(pkt);
+    }
+
+    bool natural_eos = reached_eof && !stop_requested_.load();
+    cleanup();
+    finishStopped(natural_eos);
+}
+
+}  // namespace monoflac

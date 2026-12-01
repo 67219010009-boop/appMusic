@@ -1,10 +1,13 @@
+import struct
 from dataclasses import dataclass, asdict
 import json
 import os
 import urllib.parse
 from typing import List, Dict, Optional, Any
 
-SUPPORTED_AUDIO_EXTENSIONS = {".flac", ".wav", ".wave", ".ogg", ".oga"}
+SUPPORTED_AUDIO_EXTENSIONS = {
+    ".flac", ".wav", ".wave", ".ogg", ".oga", ".mp3", ".m4a", ".opus"
+}
 
 def format_file_size(size_bytes: int) -> str:
     """Formats file size in bytes to a human-readable string (e.g. 82.4 MB)."""
@@ -41,22 +44,21 @@ class TrackInfo:
         return self.bit_depth > 16 or self.sample_rate > 48000
 
     def format_badge(self) -> str:
-        ext = os.path.splitext(self.path)[1].upper().replace(".", "") or "AUDIO"
-        rate_khz = f"{self.sample_rate / 1000.0:.1f} kHz" if self.sample_rate else "Unknown"
-        bits = f"{self.bit_depth}-bit" if self.bit_depth else ""
-        if bits and rate_khz != "Unknown":
-            res_str = f"{bits} / {rate_khz}"
-        else:
-            res_str = rate_khz
+        parts: List[str] = []
+        if self.bit_depth and self.sample_rate:
+            parts.append(f"{self.bit_depth}-bit / {self.sample_rate / 1000.0:.1f} kHz")
+        elif self.bit_depth:
+            parts.append(f"{self.bit_depth}-bit")
+        elif self.sample_rate:
+            parts.append(f"{self.sample_rate / 1000.0:.1f} kHz")
 
-        details = []
         if self.bitrate > 0:
-            details.append(format_bitrate(self.bitrate))
-        if self.file_size > 0:
-            details.append(format_file_size(self.file_size))
+            parts.append(format_bitrate(self.bitrate))
 
-        extra_str = f" • {' • '.join(details)}" if details else ""
-        return f"{'[HI-RES] ' if self.is_hi_res else ''}{res_str} {ext}{extra_str}"
+        if not parts:
+            ext = os.path.splitext(self.path)[1].upper().replace(".", "") or "AUDIO"
+            return ext
+        return " • ".join(parts)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -95,9 +97,76 @@ def parse_uri_list(uri_data: str) -> List[str]:
             paths.append(path)
     return paths
 
+def parse_flac_metadata(file_path: str) -> Optional[Dict[str, Any]]:
+    """
+    Pure-Python binary parser for FLAC STREAMINFO and VORBIS_COMMENT blocks.
+    Provides accurate bit depth, sample rate, duration, and tags without mutagen.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            if f.read(4) != b"fLaC":
+                return None
+
+            meta: Dict[str, Any] = {}
+            while True:
+                header = f.read(4)
+                if len(header) < 4:
+                    break
+                is_last = bool(header[0] & 0x80)
+                block_type = header[0] & 0x7F
+                block_len = (header[1] << 16) | (header[2] << 8) | header[3]
+
+                if block_type == 0 and block_len >= 34:  # STREAMINFO
+                    data = f.read(block_len)
+                    if len(data) >= 34:
+                        # Bytes 10..17 hold sample_rate (20b), channels-1 (3b), bps-1 (5b), total_samples (36b)
+                        val = int.from_bytes(data[10:18], "big")
+                        sample_rate = (val >> 44) & 0xFFFFF
+                        channels = ((val >> 41) & 0x7) + 1
+                        bit_depth = ((val >> 36) & 0x1F) + 1
+                        total_samples = val & 0xFFFFFFFFF
+                        meta["sample_rate"] = sample_rate
+                        meta["channels"] = channels
+                        meta["bit_depth"] = bit_depth
+                        if sample_rate > 0 and total_samples > 0:
+                            meta["duration"] = total_samples / float(sample_rate)
+                elif block_type == 4 and block_len > 0:  # VORBIS_COMMENT
+                    data = f.read(block_len)
+                    pos = 0
+                    if len(data) >= 4:
+                        vendor_len = struct.unpack_from("<I", data, pos)[0]
+                        pos += 4 + vendor_len
+                        if pos + 4 <= len(data):
+                            comment_count = struct.unpack_from("<I", data, pos)[0]
+                            pos += 4
+                            for _ in range(comment_count):
+                                if pos + 4 > len(data):
+                                    break
+                                c_len = struct.unpack_from("<I", data, pos)[0]
+                                pos += 4
+                                if pos + c_len > len(data):
+                                    break
+                                comment = data[pos : pos + c_len].decode("utf-8", errors="replace")
+                                pos += c_len
+                                if "=" in comment:
+                                    k, v = comment.split("=", 1)
+                                    kl = k.strip().lower()
+                                    if kl in ("title", "artist", "album") and v.strip():
+                                        meta[kl] = v.strip()
+                else:
+                    f.seek(block_len, os.SEEK_CUR)
+
+                if is_last:
+                    break
+            return meta if meta else None
+    except Exception:
+        return None
+
+
 def extract_track_info(file_path: str) -> TrackInfo:
     """
     Extracts audio metadata, file size, bitrate, and stream specifications from audio files.
+    Uses mutagen when available, falling back to pure-Python FLAC binary parsing.
     """
     basename = os.path.basename(file_path)
     title = os.path.splitext(basename)[0]
@@ -129,6 +198,7 @@ def extract_track_info(file_path: str) -> TrackInfo:
     except Exception:
         file_size = 0
 
+    parsed_via_mutagen = False
     try:
         from mutagen.flac import FLAC
         audio = FLAC(file_path)
@@ -139,6 +209,7 @@ def extract_track_info(file_path: str) -> TrackInfo:
             channels = int(audio.info.channels)
             if hasattr(audio.info, "bitrate") and audio.info.bitrate:
                 bitrate = int(audio.info.bitrate)
+            parsed_via_mutagen = True
 
         if audio.get("title"):
             title = audio["title"][0]
@@ -156,6 +227,7 @@ def extract_track_info(file_path: str) -> TrackInfo:
                 bit_depth = int(getattr(gen_audio.info, "bits_per_sample", 16))
                 channels = int(getattr(gen_audio.info, "channels", 2))
                 bitrate = int(getattr(gen_audio.info, "bitrate", 0))
+                parsed_via_mutagen = True
                 if gen_audio.tags:
                     for k in ("title", "TITLE"):
                         if k in gen_audio.tags:
@@ -168,6 +240,21 @@ def extract_track_info(file_path: str) -> TrackInfo:
                             album = str(gen_audio.tags[k][0])
         except Exception:
             pass
+
+    # Pure-Python FLAC fallback when mutagen is unavailable or failed
+    if not parsed_via_mutagen:
+        flac_meta = parse_flac_metadata(file_path)
+        if flac_meta:
+            sample_rate = int(flac_meta.get("sample_rate", sample_rate))
+            bit_depth = int(flac_meta.get("bit_depth", bit_depth))
+            channels = int(flac_meta.get("channels", channels))
+            duration = float(flac_meta.get("duration", duration))
+            if flac_meta.get("title"):
+                title = flac_meta["title"]
+            if flac_meta.get("artist"):
+                artist = flac_meta["artist"]
+            if flac_meta.get("album"):
+                album = flac_meta["album"]
 
     # If bitrate was not directly provided by decoder, calculate from file size and duration
     if bitrate <= 0 and file_size > 0 and duration > 0:
