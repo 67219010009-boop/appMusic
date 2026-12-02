@@ -13,12 +13,16 @@
 namespace monoflac {
 
 struct AudioDeviceInfo {
-    std::string device;  // "default" or "hw:X,Y"
-    std::string name;
+    std::string device;       // "default", "pipewire:NODE=...", or "hw:X,Y"
+    std::string name;         // Menu display name
+    std::string short_label;  // Compact button label e.g. "DAC (JM6PRO_2)"
+    std::string alsa_hw_key;  // Optional matching "hw:X,Y" for PipeWire sinks
     bool is_dac = false;
     bool is_default = false;
+    bool is_pipewire = false;
 };
 
+std::vector<AudioDeviceInfo> parsePactlSinksOutput(const std::string& output);
 std::vector<AudioDeviceInfo> getAvailableAudioDevices();
 
 enum class PlaybackState {

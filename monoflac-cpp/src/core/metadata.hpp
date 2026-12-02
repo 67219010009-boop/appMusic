@@ -26,6 +26,10 @@ struct TrackInfo {
 bool isSupportedAudioFile(const std::string& path);
 TrackInfo extractTrackInfo(const std::string& file_path);
 std::vector<std::string> scanPathsRecursively(const std::vector<std::string>& paths);
+std::vector<std::string> parseClipboardPaths(
+    const std::vector<std::string>& url_strings,
+    const std::string& gnome_copied_files,
+    const std::string& plain_text);
 std::string formatSeconds(double seconds);
 
 }  // namespace monoflac

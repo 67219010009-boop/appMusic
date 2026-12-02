@@ -88,14 +88,28 @@ std::vector<TrackInfo>& PlaylistStore::tracksMut(const std::string& name) {
 }
 
 int PlaylistStore::addPaths(const std::string& playlist_name, const std::vector<std::string>& paths) {
+    return insertPathsAt(playlist_name, static_cast<int>(tracks(playlist_name).size()), paths);
+}
+
+int PlaylistStore::insertPathsAt(
+    const std::string& playlist_name, int insert_row, const std::vector<std::string>& paths) {
     auto files = scanPathsRecursively(paths);
-    auto& list = tracksMut(playlist_name);
-    int added = 0;
+    if (files.empty()) return 0;
+    std::vector<TrackInfo> extracted;
+    extracted.reserve(files.size());
     for (const auto& f : files) {
-        list.push_back(extractTrackInfo(f));
-        ++added;
+        extracted.push_back(extractTrackInfo(f));
     }
-    return added;
+    return insertTracksAt(playlist_name, insert_row, extracted);
+}
+
+int PlaylistStore::insertTracksAt(
+    const std::string& playlist_name, int insert_row, const std::vector<TrackInfo>& new_tracks) {
+    if (new_tracks.empty()) return 0;
+    auto& list = tracksMut(playlist_name);
+    int pos = std::clamp(insert_row, 0, static_cast<int>(list.size()));
+    list.insert(list.begin() + pos, new_tracks.begin(), new_tracks.end());
+    return static_cast<int>(new_tracks.size());
 }
 
 bool PlaylistStore::removeTrack(const std::string& playlist_name, int index) {
@@ -126,6 +140,31 @@ int PlaylistStore::remapIndexAfterMove(int active_idx, int src, int dst) {
     if (src < dst && active_idx > src && active_idx <= dst) return active_idx - 1;
     if (src > dst && active_idx >= dst && active_idx < src) return active_idx + 1;
     return active_idx;
+}
+
+int PlaylistStore::remapIndexAfterInsert(int active_idx, int insert_row, int count) {
+    if (active_idx < 0 || count <= 0) return active_idx;
+    if (insert_row <= active_idx) return active_idx + count;
+    return active_idx;
+}
+
+int PlaylistStore::computeDropInsertRow(
+    int hover_row, int hover_y, int row_top, int row_height, int row_count) {
+    if (row_count <= 0) return 0;
+    if (hover_row < 0 || hover_row >= row_count) {
+        return (hover_y <= 0) ? 0 : row_count;
+    }
+    int mid_y = row_top + (row_height / 2);
+    return (hover_y < mid_y) ? hover_row : (hover_row + 1);
+}
+
+int PlaylistStore::computeInternalMoveTarget(int from_row, int insert_row, int row_count) {
+    if (row_count <= 0 || from_row < 0 || from_row >= row_count) return from_row;
+    int clamped = std::clamp(insert_row, 0, row_count);
+    // Dropping in the gap immediately before or immediately after the same row is a no-op
+    if (clamped == from_row || clamped == from_row + 1) return from_row;
+    if (clamped < from_row) return clamped;
+    return std::min(row_count - 1, clamped - 1);
 }
 
 void PlaylistStore::load() {
@@ -234,6 +273,10 @@ AppSettings PlaylistStore::loadSettings() const {
             s.eq_enabled = o.value("eq_enabled").toBool(false);
             s.eq_preamp = std::clamp(o.value("eq_preamp").toDouble(0.0), kEqMinDb, kEqMaxDb);
             s.eq_preset = o.value("eq_preset").toString("Flat").toStdString();
+            s.output_device = o.value("output_device").toString("default").toStdString();
+            s.output_label = o.value("output_label").toString("Auto").toStdString();
+            if (s.output_device.empty()) s.output_device = "default";
+            if (s.output_label.empty()) s.output_label = "Auto";
             QJsonArray bands = o.value("eq_bands").toArray();
             if (bands.size() == kEqBandCount) {
                 for (int i = 0; i < kEqBandCount; ++i) {
@@ -251,6 +294,8 @@ void PlaylistStore::saveSettings(const AppSettings& s) const {
     o["eq_enabled"] = s.eq_enabled;
     o["eq_preamp"] = s.eq_preamp;
     o["eq_preset"] = QString::fromStdString(s.eq_preset);
+    o["output_device"] = QString::fromStdString(s.output_device);
+    o["output_label"] = QString::fromStdString(s.output_label);
     QJsonArray bands;
     for (double g : s.eq_bands) bands.append(g);
     o["eq_bands"] = bands;

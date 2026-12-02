@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <random>
 
+#include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -42,10 +44,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     playing_playlist_ = store_.activePlaylistName();
 
-    // Restore saved volume & EQ
+    // Restore saved volume, EQ & output device
     AppSettings settings = store_.loadSettings();
     pre_mute_vol_ = settings.volume > 0.0 ? settings.volume : 0.5;
+    output_label_ = settings.output_label.empty() ? "Auto" : settings.output_label;
     engine_.setVolume(settings.volume);
+    engine_.setOutputDevice(settings.output_device);
     engine_.equalizer().setPreamp(settings.eq_preamp);
     engine_.equalizer().setBands(settings.eq_bands);
     engine_.equalizer().setEnabled(settings.eq_enabled);
@@ -53,6 +57,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     buildUi();
     setupShortcuts();
 
+    btn_dac_->setText(QStringLiteral("OUT: ") + QString::fromStdString(output_label_) + QStringLiteral(" ▾"));
     {
         QSignalBlocker block_vol(vol_slider_);
         vol_slider_->setValue(static_cast<int>(std::llround(settings.volume * 100.0)));
@@ -102,8 +107,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     });
 
     engine_.setOnOutputFallback([this](const std::string&) {
-        QMetaObject::invokeMethod(this, [this]() {
+        const uint64_t gen = engine_.playbackGeneration();
+        QMetaObject::invokeMethod(this, [this, gen]() {
+            if (gen != engine_.playbackGeneration()) return;
+            output_label_ = "Auto";
             btn_dac_->setText(QStringLiteral("OUT: Auto ▾"));
+            saveAllSettings();
         }, Qt::QueuedConnection);
     });
 
@@ -423,10 +432,46 @@ void MainWindow::buildUi() {
         playTrackAtIndex(row, store_.activePlaylistName());
     });
     connect(table_, &PlaylistTableWidget::rowMoved, this, &MainWindow::moveTrackInActivePlaylist);
-    connect(table_, &PlaylistTableWidget::filesDropped, this, [this](const QStringList& paths) {
+    connect(table_, &PlaylistTableWidget::filesDroppedAt, this, [this](const QStringList& paths, int insert_row) {
         std::vector<std::string> vec;
         for (const auto& p : paths) vec.push_back(p.toStdString());
-        addPathsAndOptionallyPlay(vec, false);
+        insertPathsAtRow(vec, insert_row, false);
+    });
+
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(table_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        QMenu menu(this);
+        int clicked_row = table_->indexAt(pos).row();
+        if (clicked_row >= 0) {
+            table_->selectRow(clicked_row);
+            QAction* act_paste_before = menu.addAction(QStringLiteral("Paste Files Before Here"));
+            connect(act_paste_before, &QAction::triggered, this, [this, clicked_row]() {
+                pasteFromClipboard(clicked_row);
+            });
+        }
+        QAction* act_paste_end = menu.addAction(QStringLiteral("Paste Files to Playlist (Ctrl+V)"));
+        connect(act_paste_end, &QAction::triggered, this, [this]() {
+            pasteFromClipboard(-1);
+        });
+        if (clicked_row >= 0) {
+            menu.addSeparator();
+            QAction* act_up = menu.addAction(QStringLiteral("Move Up (Alt+Up)"));
+            act_up->setEnabled(clicked_row > 0);
+            connect(act_up, &QAction::triggered, this, [this, clicked_row]() {
+                moveTrackInActivePlaylist(clicked_row, clicked_row - 1);
+            });
+            QAction* act_down = menu.addAction(QStringLiteral("Move Down (Alt+Down)"));
+            act_down->setEnabled(clicked_row + 1 < table_->rowCount());
+            connect(act_down, &QAction::triggered, this, [this, clicked_row]() {
+                moveTrackInActivePlaylist(clicked_row, clicked_row + 1);
+            });
+            menu.addSeparator();
+            QAction* act_del = menu.addAction(QStringLiteral("Remove Track (Del)"));
+            connect(act_del, &QAction::triggered, this, [this]() {
+                removeSelectedTrack();
+            });
+        }
+        menu.exec(table_->viewport()->mapToGlobal(pos));
     });
 
     splitter_->addWidget(table_);
@@ -524,6 +569,7 @@ void MainWindow::setupShortcuts() {
         if (row >= 0 && row + 1 < table_->rowCount()) moveTrackInActivePlaylist(row, row + 1);
     });
     bind(QKeySequence(Qt::Key_Delete), [this]() { removeSelectedTrack(); });
+    bind(QKeySequence::Paste, [this]() { pasteFromClipboard(-1); });
 }
 
 double MainWindow::effectiveDuration() const {
@@ -620,20 +666,68 @@ void MainWindow::saveAllSettings() {
     s.eq_preamp = eq.preamp_db;
     s.eq_bands = eq.bands;
     s.eq_preset = eq_panel_->presetName();
+    s.output_device = engine_.outputDevice();
+    s.output_label = output_label_;
     store_.saveSettings(s);
 }
 
 void MainWindow::addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play) {
+    int end_row = static_cast<int>(store_.tracks(store_.activePlaylistName()).size());
+    insertPathsAtRow(paths, end_row, auto_play);
+}
+
+void MainWindow::insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play) {
     std::string active = store_.activePlaylistName();
-    int first_new_index = static_cast<int>(store_.tracks(active).size());
-    int added = store_.addPaths(active, paths);
+    int total_before = static_cast<int>(store_.tracks(active).size());
+    int clamped_row = std::clamp(insert_row, 0, total_before);
+    int added = store_.insertPathsAt(active, clamped_row, paths);
     if (added > 0) {
+        if (active == playing_playlist_) {
+            current_track_index_ = PlaylistStore::remapIndexAfterInsert(current_track_index_, clamped_row, added);
+        }
         loadActivePlaylistTable();
+        if (clamped_row < table_->rowCount()) {
+            table_->selectRow(clamped_row);
+        }
         store_.save();
         if (auto_play || (!engine_.isPlaying() && current_track_index_ < 0)) {
-            playTrackAtIndex(first_new_index, active);
+            playTrackAtIndex(clamped_row, active);
         }
     }
+}
+
+void MainWindow::pasteFromClipboard(int insert_row) {
+    const QClipboard* cb = QApplication::clipboard();
+    if (!cb) return;
+    const QMimeData* mime = cb->mimeData();
+    if (!mime) return;
+
+    std::vector<std::string> urls;
+    if (mime->hasUrls()) {
+        for (const QUrl& u : mime->urls()) {
+            if (u.isLocalFile()) {
+                urls.push_back(u.toEncoded().toStdString());
+            }
+        }
+    }
+
+    std::string gnome_files;
+    if (mime->hasFormat(QStringLiteral("x-special/gnome-copied-files"))) {
+        gnome_files = QString::fromUtf8(mime->data(QStringLiteral("x-special/gnome-copied-files"))).toStdString();
+    }
+
+    std::string plain_text;
+    if (mime->hasText()) {
+        plain_text = mime->text().toStdString();
+    }
+
+    auto paths = parseClipboardPaths(urls, gnome_files, plain_text);
+    if (paths.empty()) return;
+
+    int target_row = (insert_row >= 0)
+        ? insert_row
+        : static_cast<int>(store_.tracks(store_.activePlaylistName()).size());
+    insertPathsAtRow(paths, target_row, false);
 }
 
 void MainWindow::moveTrackInActivePlaylist(int from_row, int to_row) {
@@ -855,6 +949,7 @@ void MainWindow::toggleMute() {
 
 void MainWindow::openDacMenu() {
     auto devices = getAvailableAudioDevices();
+    std::string current_dev = engine_.outputDevice();
     QMenu menu(this);
     bool has_dac = false;
     for (const auto& d : devices) {
@@ -862,16 +957,16 @@ void MainWindow::openDacMenu() {
     }
 
     for (const auto& d : devices) {
-        QAction* act = menu.addAction(QString::fromStdString(d.name));
+        QString label = QString::fromStdString(d.name);
+        if (d.device == current_dev) {
+            label = QStringLiteral("✓  ") + label;
+        }
+        QAction* act = menu.addAction(label);
         connect(act, &QAction::triggered, this, [this, d]() {
+            output_label_ = d.short_label.empty() ? "Auto" : d.short_label;
+            btn_dac_->setText(QStringLiteral("OUT: ") + QString::fromStdString(output_label_) + QStringLiteral(" ▾"));
             engine_.setOutputDevice(d.device);
-            if (d.is_default) {
-                btn_dac_->setText(QStringLiteral("OUT: Auto ▾"));
-            } else if (d.is_dac) {
-                btn_dac_->setText(QStringLiteral("OUT: DAC (") + QString::fromStdString(d.device) + QStringLiteral(") ▾"));
-            } else {
-                btn_dac_->setText(QStringLiteral("OUT: ALSA (") + QString::fromStdString(d.device) + QStringLiteral(") ▾"));
-            }
+            saveAllSettings();
         });
         if (d.is_default && !has_dac) {
             menu.addSeparator();

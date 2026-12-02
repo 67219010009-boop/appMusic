@@ -46,6 +46,8 @@ private:
     double effectiveDuration() const;
 
     bool playTrackAtIndex(int index, const std::string& playlist_name = "");
+    void insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play);
+    void pasteFromClipboard(int insert_row = -1);
     void moveTrackInActivePlaylist(int from_row, int to_row);
     void removeSelectedTrack();
     void togglePlayPause();
@@ -64,6 +66,7 @@ private:
     MprisService* mpris_ = nullptr;
 
     std::string playing_playlist_ = "Default";
+    std::string output_label_ = "Auto";
     int current_track_index_ = -1;
     double known_track_duration_ = 0.0;
     int play_mode_ = 1;  // 0 = Off, 1 = Loop All, 2 = Repeat One

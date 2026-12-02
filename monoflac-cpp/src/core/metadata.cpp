@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <set>
+#include <sstream>
+#include <unordered_set>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -186,6 +188,100 @@ std::string formatSeconds(double seconds) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
     return std::string(buf);
+}
+
+namespace {
+
+int hexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string percentDecodeUtf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hexVal(s[i + 1]);
+            int lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::string trimWhitespaceAndQuotes(std::string s) {
+    auto notSpace = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), notSpace));
+    s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
+    if (s.size() >= 2 && ((s.front() == '\'' && s.back() == '\'') ||
+                          (s.front() == '"' && s.back() == '"'))) {
+        s = s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+std::string normalizeClipboardLine(const std::string& raw) {
+    std::string line = trimWhitespaceAndQuotes(raw);
+    if (line.empty() || line[0] == '#') return "";
+    if (line == "copy" || line == "cut") return "";
+    if (line.rfind("file://", 0) == 0) {
+        std::string rest = line.substr(7);
+        if (rest.rfind("localhost/", 0) == 0) {
+            rest = rest.substr(9);
+        }
+        if (rest.empty() || rest[0] != '/') return "";
+        return percentDecodeUtf8(rest);
+    }
+    if (!line.empty() && line[0] == '/') {
+        return line;
+    }
+    return "";
+}
+
+}  // namespace
+
+std::vector<std::string> parseClipboardPaths(
+    const std::vector<std::string>& url_strings,
+    const std::string& gnome_copied_files,
+    const std::string& plain_text) {
+    std::vector<std::string> result;
+    std::unordered_set<std::string> seen;
+
+    auto pushUnique = [&](const std::string& raw) {
+        std::string path = normalizeClipboardLine(raw);
+        if (!path.empty() && seen.insert(path).second) {
+            result.push_back(std::move(path));
+        }
+    };
+
+    for (const auto& u : url_strings) {
+        pushUnique(u);
+    }
+
+    auto parseLines = [&](const std::string& block) {
+        std::istringstream iss(block);
+        std::string line;
+        while (std::getline(iss, line)) {
+            pushUnique(line);
+        }
+    };
+
+    if (!gnome_copied_files.empty()) {
+        parseLines(gnome_copied_files);
+    }
+    if (!plain_text.empty()) {
+        parseLines(plain_text);
+    }
+
+    return result;
 }
 
 }  // namespace monoflac

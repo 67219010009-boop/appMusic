@@ -186,6 +186,8 @@ void testPlaylistStoreReorderAndPersistence() {
         s.eq_preamp = 1.5;
         s.eq_bands[0] = 4.0;
         s.eq_preset = "Custom";
+        s.output_device = "pipewire:NODE=alsa_output.usb-Synaptics_JM6PRO_2-00.analog-stereo";
+        s.output_label = "DAC (JM6PRO_2)";
         store.saveSettings(s);
     }
 
@@ -195,15 +197,97 @@ void testPlaylistStoreReorderAndPersistence() {
         assert(store2.tracks("Jazz").size() == 3);
         assert(store2.tracks("Jazz")[2].title == "Track A");
 
+        // Positional insert before first track (index 0)
+        TrackInfo t0;
+        t0.path = "/tmp/first.flac"; t0.title = "Very First"; t0.artist = "Artist";
+        int inserted = store2.insertTracksAt("Jazz", 0, {t0});
+        assert(inserted == 1);
+        assert(store2.tracks("Jazz")[0].title == "Very First");
+        assert(store2.tracks("Jazz")[1].title == "Track B");
+        assert(PlaylistStore::remapIndexAfterInsert(0, 0, 1) == 1);
+        assert(PlaylistStore::remapIndexAfterInsert(2, 0, 2) == 4);
+        assert(PlaylistStore::remapIndexAfterInsert(1, 2, 3) == 1);
+        assert(PlaylistStore::remapIndexAfterInsert(-1, 0, 2) == -1);
+
+        // Drop insertion math (above row 0 -> 0; dragging row 3 above row 0 -> 0; dragging row 0 below row 2 -> 2)
+        assert(PlaylistStore::computeDropInsertRow(0, 4, 0, 26, 4) == 0);
+        assert(PlaylistStore::computeDropInsertRow(0, 20, 0, 26, 4) == 1);
+        assert(PlaylistStore::computeDropInsertRow(-1, 200, 0, 0, 4) == 4);
+        assert(PlaylistStore::computeInternalMoveTarget(3, 0, 4) == 0);
+        assert(PlaylistStore::computeInternalMoveTarget(0, 3, 4) == 2);
+        assert(PlaylistStore::computeInternalMoveTarget(1, 1, 4) == 1);
+        assert(PlaylistStore::computeInternalMoveTarget(1, 2, 4) == 1);
+
         AppSettings s2 = store2.loadSettings();
         assert(std::abs(s2.volume - 0.75) < 1e-3);
         assert(s2.eq_enabled);
         assert(std::abs(s2.eq_preamp - 1.5) < 1e-3);
         assert(std::abs(s2.eq_bands[0] - 4.0) < 1e-3);
+        assert(s2.output_device == "pipewire:NODE=alsa_output.usb-Synaptics_JM6PRO_2-00.analog-stereo");
+        assert(s2.output_label == "DAC (JM6PRO_2)");
     }
 
     fs::remove_all(tmp_dir);
     std::cout << "[PASS] testPlaylistStoreReorderAndPersistence\n";
+}
+
+void testClipboardPathParsing() {
+    // 1. URI list with %20 and Thai UTF-8 (%E0%B9%80%E0%B8%9E%E0%B8%A5%E0%B8%87 = เพลง)
+    auto p1 = parseClipboardPaths(
+        {"file:///home/user/My%20Music/%E0%B9%80%E0%B8%9E%E0%B8%A5%E0%B8%87.flac"},
+        "",
+        "");
+    assert(p1.size() == 1);
+    assert(p1[0] == "/home/user/My Music/เพลง.flac");
+
+    // 2. GNOME/Thunar x-special/gnome-copied-files format
+    auto p2 = parseClipboardPaths(
+        {},
+        "copy\nfile:///tmp/a%201.flac\nfile:///tmp/b.wav\n",
+        "");
+    assert(p2.size() == 2);
+    assert(p2[0] == "/tmp/a 1.flac");
+    assert(p2[1] == "/tmp/b.wav");
+
+    // 3. Plain text newline paths with quotes & duplicates
+    auto p3 = parseClipboardPaths(
+        {},
+        "",
+        "'/tmp/track1.flac'\n\"/tmp/track 2.flac\"\n/tmp/track1.flac\n");
+    assert(p3.size() == 2);
+    assert(p3[0] == "/tmp/track1.flac");
+    assert(p3[1] == "/tmp/track 2.flac");
+
+    std::cout << "[PASS] testClipboardPathParsing\n";
+}
+
+void testPipeWireSinkParsing() {
+    std::string sample =
+        "Sink #59\n"
+        "\tName: alsa_output.pci-0000_03_00.6.analog-stereo\n"
+        "\tDescription: Ryzen HD Audio Controller Analog Stereo\n"
+        "\tProperties:\n"
+        "\t\talsa.card = \"2\"\n"
+        "\t\talsa.device = \"0\"\n"
+        "Sink #142\n"
+        "\tName: alsa_output.usb-Synaptics_JM6PRO_2-00.analog-stereo\n"
+        "\tDescription: JM6PRO_2 Analog Stereo\n"
+        "\tProperties:\n"
+        "\t\talsa.card = \"0\"\n"
+        "\t\talsa.device = \"0\"\n";
+
+    auto devs = parsePactlSinksOutput(sample);
+    assert(devs.size() == 2);
+    assert(devs[0].device == "pipewire:NODE=alsa_output.pci-0000_03_00.6.analog-stereo");
+    assert(!devs[0].is_dac);
+    assert(devs[0].alsa_hw_key == "hw:2,0");
+
+    assert(devs[1].device == "pipewire:NODE=alsa_output.usb-Synaptics_JM6PRO_2-00.analog-stereo");
+    assert(devs[1].is_dac);
+    assert(devs[1].alsa_hw_key == "hw:0,0");
+    assert(devs[1].short_label.find("JM6PRO_2") != std::string::npos);
+
+    std::cout << "[PASS] testPipeWireSinkParsing\n";
 }
 
 void testAudioEngineRealSeekWhilePlayingAndPaused() {
@@ -279,6 +363,8 @@ int main() {
     testLrcParserAndEmbeddedFallback();
     testMetadataFormatSpec();
     testPlaylistStoreReorderAndPersistence();
+    testClipboardPathParsing();
+    testPipeWireSinkParsing();
     testAudioEngineRealSeekWhilePlayingAndPaused();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;

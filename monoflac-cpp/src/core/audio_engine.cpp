@@ -5,9 +5,11 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <map>
 #include <regex>
+#include <sstream>
 
 #include <alsa/asoundlib.h>
 
@@ -179,12 +181,134 @@ bool performFfmpegSeek(
     return ret >= 0;
 }
 
+bool looksLikeUsbDac(const std::string& text) {
+    std::string low = toLowerStr(text);
+    for (const char* kw : {
+             "dac", "usb-audio", "usb audio", "alsa_output.usb-", "hifi",
+             "dragonfly", "topping", "fiio", "schiit", "ifi", "chord",
+             "jm6", "moondrop", "ibasso", "hiby", "shanling", "cx31993", "cs43131"}) {
+        if (low.find(kw) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string makeShortDeviceLabel(const std::string& desc, bool is_dac) {
+    std::string clean = desc;
+    for (const char* suffix : {" Analog Stereo", " Digital Stereo (HDMI)", " Controller", " Pro"}) {
+        auto pos = clean.find(suffix);
+        if (pos != std::string::npos && pos > 2) {
+            clean = clean.substr(0, pos);
+        }
+    }
+    // UTF-8 safe truncation to max 22 bytes without splitting multi-byte codepoints
+    if (clean.size() > 22) {
+        size_t cut = 22;
+        while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80) {
+            --cut;
+        }
+        clean = clean.substr(0, cut);
+    }
+    if (is_dac) return "DAC (" + clean + ")";
+    return clean;
+}
+
+std::string runPactlListSinks() {
+    FILE* pipe = popen("LC_ALL=C pactl list sinks 2>/dev/null", "r");
+    if (!pipe) return "";
+    std::string out;
+    char buf[4096];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), pipe)) {
+        out.append(buf, n);
+    }
+    pclose(pipe);
+    return out;
+}
+
 }  // namespace
+
+std::vector<AudioDeviceInfo> parsePactlSinksOutput(const std::string& output) {
+    std::vector<AudioDeviceInfo> sinks;
+    std::istringstream iss(output);
+    std::string line;
+
+    bool in_sink = false;
+    std::string sink_name;
+    std::string sink_desc;
+    std::string alsa_card;
+    std::string alsa_dev;
+
+    auto flushSink = [&]() {
+        if (!in_sink || sink_name.empty()) return;
+        std::string desc = sink_desc.empty() ? sink_name : sink_desc;
+        bool is_dac = looksLikeUsbDac(sink_name + " " + desc);
+        std::string hw_key;
+        if (!alsa_card.empty()) {
+            hw_key = "hw:" + alsa_card + "," + (alsa_dev.empty() ? "0" : alsa_dev);
+        }
+        AudioDeviceInfo info;
+        info.device = "pipewire:NODE=" + sink_name;
+        info.name = (is_dac ? "[DAC] " : "[PipeWire] ") + desc;
+        info.short_label = makeShortDeviceLabel(desc, is_dac);
+        info.alsa_hw_key = hw_key;
+        info.is_dac = is_dac;
+        info.is_default = false;
+        info.is_pipewire = true;
+        sinks.push_back(std::move(info));
+    };
+
+    auto stripQuotes = [](std::string v) {
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '"')) v.erase(v.begin());
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '"' || v.back() == '\r')) v.pop_back();
+        return v;
+    };
+
+    while (std::getline(iss, line)) {
+        if (line.rfind("Sink #", 0) == 0) {
+            flushSink();
+            in_sink = true;
+            sink_name.clear();
+            sink_desc.clear();
+            alsa_card.clear();
+            alsa_dev.clear();
+            continue;
+        }
+        if (!in_sink) continue;
+
+        auto trimmed = line;
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+        while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n')) trimmed.pop_back();
+
+        if (trimmed.rfind("Name:", 0) == 0) {
+            sink_name = stripQuotes(trimmed.substr(5));
+        } else if (trimmed.rfind("Description:", 0) == 0) {
+            sink_desc = stripQuotes(trimmed.substr(12));
+        } else if (trimmed.rfind("alsa.card =", 0) == 0) {
+            alsa_card = stripQuotes(trimmed.substr(11));
+        } else if (trimmed.rfind("alsa.device =", 0) == 0) {
+            alsa_dev = stripQuotes(trimmed.substr(13));
+        }
+    }
+    flushSink();
+    return sinks;
+}
 
 std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
     std::vector<AudioDeviceInfo> devices;
-    devices.push_back({"default", "System Default (PipeWire / Auto)", false, true});
+    devices.push_back({"default", "System Default (Auto)", "Auto", "", false, true, true});
 
+    // 1. Live PipeWire sinks (supports targeting USB DACs & internal outputs with zero EBUSY)
+    auto pw_sinks = parsePactlSinksOutput(runPactlListSinks());
+    std::map<std::string, std::string> hw_to_pw;
+    // Put DACs first for convenience
+    for (const auto& s : pw_sinks) {
+        if (!s.alsa_hw_key.empty()) hw_to_pw[s.alsa_hw_key] = s.device;
+        if (s.is_dac) devices.push_back(s);
+    }
+    for (const auto& s : pw_sinks) {
+        if (!s.is_dac) devices.push_back(s);
+    }
+
+    // 2. Direct ALSA hardware cards (only add cards not already exposed via PipeWire, or as Direct ALSA fallback)
     std::map<int, std::string> card_names;
     {
         std::ifstream f("/proc/asound/cards");
@@ -216,20 +340,21 @@ std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
             try {
                 int c = std::stoi(card_dev.substr(0, dash));
                 int d = std::stoi(card_dev.substr(dash + 1));
-                std::string card_desc = card_names.count(c) ? card_names[c] : ("Card " + std::to_string(c));
-                std::string low = toLowerStr(card_desc + " " + dev_name);
-                bool is_dac = false;
-                for (const char* kw : {"dac", "usb-audio", "usb audio", "hifi", "dragonfly", "topping", "fiio", "schiit", "ifi", "chord"}) {
-                    if (low.find(kw) != std::string::npos) {
-                        is_dac = true;
-                        break;
-                    }
+                std::string hw_id = "hw:" + std::to_string(c) + "," + std::to_string(d);
+                if (hw_to_pw.count(hw_id)) {
+                    // Already represented by a live PipeWire sink without EBUSY conflict
+                    continue;
                 }
-                std::string prefix = is_dac ? "[DAC] " : "[ALSA] ";
+                std::string card_desc = card_names.count(c) ? card_names[c] : ("Card " + std::to_string(c));
+                bool is_dac = looksLikeUsbDac(card_desc + " " + dev_name);
+                std::string prefix = is_dac ? "[DAC Direct] " : "[ALSA] ";
                 devices.push_back({
-                    "hw:" + std::to_string(c) + "," + std::to_string(d),
+                    hw_id,
                     prefix + dev_name + " (" + card_desc + ")",
+                    (is_dac ? "DAC (" : "ALSA (") + hw_id + ")",
+                    hw_id,
                     is_dac,
+                    false,
                     false
                 });
             } catch (...) {
@@ -393,13 +518,17 @@ void AudioEngine::setVolume(double volume) {
 void AudioEngine::setOutputDevice(const std::string& device) {
     double cur_pos = position();
     bool was_playing = isPlaying();
+    bool was_active = (state_.load() != PlaybackState::Stopped);
+    if (was_active) {
+        stopThread();
+    }
     std::string file_copy;
     {
         std::lock_guard<std::mutex> lock(device_mutex_);
         output_device_ = device.empty() ? "default" : device;
         file_copy = current_file_;
     }
-    if (!file_copy.empty() && state_.load() != PlaybackState::Stopped) {
+    if (!file_copy.empty() && was_active) {
         load(file_copy, was_playing, cur_pos);
     }
 }
@@ -510,7 +639,28 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     snd_pcm_format_t alsa_fmt = SND_PCM_FORMAT_FLOAT_LE;
 
     if (!use_null_sink) {
-        if (!openAlsaPcm(&pcm, device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
+        bool opened = openAlsaPcm(&pcm, device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt);
+
+        // If raw hw:X,Y failed (e.g. -EBUSY under PipeWire or format mismatch),
+        // try plughw:X,Y then the matching PipeWire sink node before giving up on the chosen device!
+        if (!opened && device.rfind("hw:", 0) == 0) {
+            out_rate = static_cast<unsigned int>(src_rate);
+            opened = openAlsaPcm(&pcm, "plug" + device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt);
+            if (!opened) {
+                auto pw_sinks = parsePactlSinksOutput(runPactlListSinks());
+                for (const auto& s : pw_sinks) {
+                    if (s.alsa_hw_key == device) {
+                        out_rate = static_cast<unsigned int>(src_rate);
+                        if (openAlsaPcm(&pcm, s.device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
+                            opened = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!opened) {
             if (device != "default") {
                 out_rate = static_cast<unsigned int>(src_rate);
                 if (!openAlsaPcm(&pcm, "default", out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
@@ -519,11 +669,14 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                     finishStopped(false);
                     return;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(device_mutex_);
-                    output_device_ = "default";
+                bool is_current = (gen == playback_gen_.load() && !stop_requested_.load());
+                if (is_current) {
+                    {
+                        std::lock_guard<std::mutex> lock(device_mutex_);
+                        output_device_ = "default";
+                    }
+                    notifyOutputFallback("default");
                 }
-                notifyOutputFallback("default");
             } else {
                 cleanup();
                 notifyError("Failed to open PipeWire/ALSA audio output");

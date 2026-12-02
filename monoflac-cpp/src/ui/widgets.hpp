@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDragEnterEvent>
+#include <QDragLeaveEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QMouseEvent>
@@ -36,8 +37,9 @@ private:
 };
 
 // Audacious-style playlist table supporting:
-// 1. Internal drag-and-drop row reordering (emits rowMoved without Qt cell corruption)
-// 2. External file/folder drag-and-drop (emits filesDropped)
+// 1. Exact positional drag-and-drop row reordering (including dropping ABOVE row 0)
+// 2. Exact positional external file/folder drag-and-drop insertion
+// 3. Crisp glowing horizontal drop insertion indicator painted on the viewport
 class PlaylistTableWidget : public QTableWidget {
     Q_OBJECT
 
@@ -46,12 +48,20 @@ public:
 
 signals:
     void rowMoved(int from_row, int to_row);
-    void filesDropped(const QStringList& paths);
+    void filesDroppedAt(const QStringList& paths, int insert_row);
 
 protected:
+    void paintEvent(QPaintEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
     void dropEvent(QDropEvent* event) override;
+
+private:
+    int computeInsertRowForPos(const QPoint& pos) const;
+    void clearDropIndicator();
+
+    int drop_insert_row_ = -1;
 };
 
 }  // namespace monoflac

@@ -3,9 +3,13 @@
 #include <algorithm>
 
 #include <QMimeData>
+#include <QPainter>
+#include <QScrollBar>
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QUrl>
+
+#include "core/playlist_store.hpp"
 
 namespace monoflac {
 
@@ -75,32 +79,104 @@ PlaylistTableWidget::PlaylistTableWidget(QWidget* parent) : QTableWidget(0, 4, p
     setDragEnabled(true);
     setAcceptDrops(true);
     viewport()->setAcceptDrops(true);
-    setDropIndicatorShown(true);
+    setDropIndicatorShown(false);  // We paint our own crisp luminous insertion bar
     setDragDropOverwriteMode(false);
     setDragDropMode(QAbstractItemView::DragDrop);
-    setDefaultDropAction(Qt::MoveAction);
+    setDefaultDropAction(Qt::CopyAction);
+}
+
+int PlaylistTableWidget::computeInsertRowForPos(const QPoint& pos) const {
+    const int count = rowCount();
+    if (count <= 0) return 0;
+
+    QModelIndex idx = indexAt(pos);
+    if (!idx.isValid()) {
+        return (pos.y() <= 0) ? 0 : count;
+    }
+    QRect r = visualRect(idx);
+    return PlaylistStore::computeDropInsertRow(idx.row(), pos.y(), r.top(), r.height(), count);
+}
+
+void PlaylistTableWidget::clearDropIndicator() {
+    if (drop_insert_row_ != -1) {
+        drop_insert_row_ = -1;
+        viewport()->update();
+    }
+}
+
+void PlaylistTableWidget::paintEvent(QPaintEvent* event) {
+    QTableWidget::paintEvent(event);
+    if (drop_insert_row_ < 0) return;
+
+    QPainter p(viewport());
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    int y = 2;
+    if (rowCount() > 0) {
+        if (drop_insert_row_ == 0) {
+            QRect r = visualRect(model()->index(0, 0));
+            y = std::max(2, r.top());
+        } else if (drop_insert_row_ >= rowCount()) {
+            QRect r = visualRect(model()->index(rowCount() - 1, 0));
+            y = std::min(viewport()->height() - 3, r.bottom());
+        } else {
+            QRect r = visualRect(model()->index(drop_insert_row_, 0));
+            y = std::max(2, r.top());
+        }
+    }
+
+    const int w = viewport()->width();
+    p.fillRect(0, y - 2, w, 5, QColor(190, 225, 255, 85));
+    p.fillRect(0, y, w, 2, QColor(255, 255, 255, 255));
+    p.setBrush(QColor(255, 255, 255));
+    p.setPen(Qt::NoPen);
+    p.drawEllipse(QPoint(5, y + 1), 3, 3);
 }
 
 void PlaylistTableWidget::dragEnterEvent(QDragEnterEvent* event) {
     if (event->source() == this || event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        drop_insert_row_ = computeInsertRowForPos(event->position().toPoint());
+        viewport()->update();
     } else {
         QTableWidget::dragEnterEvent(event);
     }
 }
 
 void PlaylistTableWidget::dragMoveEvent(QDragMoveEvent* event) {
-    if (event->source() == this) {
-        QTableWidget::dragMoveEvent(event);
-        event->acceptProposedAction();
-    } else if (event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
+    if (event->source() == this || event->mimeData()->hasUrls()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        QPoint pos = event->position().toPoint();
+        // Smooth edge auto-scrolling when dragging near top or bottom of a tall playlist
+        constexpr int kScrollMargin = 24;
+        if (auto* sb = verticalScrollBar()) {
+            if (pos.y() < kScrollMargin) {
+                sb->setValue(sb->value() - 1);
+            } else if (pos.y() > viewport()->height() - kScrollMargin) {
+                sb->setValue(sb->value() + 1);
+            }
+        }
+        int next_row = computeInsertRowForPos(pos);
+        if (next_row != drop_insert_row_) {
+            drop_insert_row_ = next_row;
+            viewport()->update();
+        }
     } else {
         QTableWidget::dragMoveEvent(event);
     }
 }
 
+void PlaylistTableWidget::dragLeaveEvent(QDragLeaveEvent* event) {
+    clearDropIndicator();
+    QTableWidget::dragLeaveEvent(event);
+}
+
 void PlaylistTableWidget::dropEvent(QDropEvent* event) {
+    const int insert_row = computeInsertRowForPos(event->position().toPoint());
+    clearDropIndicator();
+
     if (event->mimeData()->hasUrls()) {
         QStringList paths;
         for (const QUrl& url : event->mimeData()->urls()) {
@@ -111,17 +187,14 @@ void PlaylistTableWidget::dropEvent(QDropEvent* event) {
         event->setDropAction(Qt::CopyAction);
         event->accept();
         if (!paths.isEmpty()) {
-            emit filesDropped(paths);
+            emit filesDroppedAt(paths, insert_row);
         }
         return;
     }
 
     if (event->source() == this) {
         int from_row = currentRow();
-        QModelIndex idx = indexAt(event->position().toPoint());
-        int to_row = idx.isValid() ? idx.row() : (rowCount() - 1);
-        // Use CopyAction (not MoveAction) so QAbstractItemView::startDrag()
-        // does NOT call clearOrRemove() and delete the moved row!
+        int to_row = PlaylistStore::computeInternalMoveTarget(from_row, insert_row, rowCount());
         if (from_row >= 0 && to_row >= 0 && from_row != to_row && to_row < rowCount()) {
             event->setDropAction(Qt::CopyAction);
             event->accept();
