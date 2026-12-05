@@ -192,6 +192,8 @@ void PlaylistStore::load() {
                     t.title = o.value("title").toString().toStdString();
                     t.artist = o.value("artist").toString().toStdString();
                     t.album = o.value("album").toString().toStdString();
+                    t.year = o.value("year").toString().toStdString();
+                    t.codec = o.value("codec").toString().toStdString();
                     t.duration = o.value("duration").toDouble(0.0);
                     t.sample_rate = o.value("sample_rate").toInt(0);
                     t.bit_depth = o.value("bit_depth").toInt(0);
@@ -241,6 +243,8 @@ void PlaylistStore::save() const {
                 o["title"] = QString::fromStdString(t.title);
                 o["artist"] = QString::fromStdString(t.artist);
                 o["album"] = QString::fromStdString(t.album);
+                o["year"] = QString::fromStdString(t.year);
+                o["codec"] = QString::fromStdString(t.codec);
                 o["duration"] = t.duration;
                 o["sample_rate"] = t.sample_rate;
                 o["bit_depth"] = t.bit_depth;

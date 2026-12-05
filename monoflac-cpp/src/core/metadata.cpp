@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -125,6 +127,16 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
                 if (info.bitrate <= 0 && cp->bit_rate > 0) {
                     info.bitrate = cp->bit_rate;
                 }
+                if (cp->codec_id != AV_CODEC_ID_NONE) {
+                    const char* cname = avcodec_get_name(cp->codec_id);
+                    if (cname && cname[0] != '\0' && std::string(cname) != "none") {
+                        std::string cs = cname;
+                        if (cs.rfind("pcm_", 0) == 0) cs = "WAV";
+                        std::transform(cs.begin(), cs.end(), cs.begin(),
+                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                        info.codec = cs;
+                    }
+                }
             }
 
             auto readMeta = [&](AVDictionary* d) {
@@ -135,6 +147,14 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
                 if (!a.empty()) info.artist = a;
                 std::string alb = getTagCaseInsensitive(d, {"album", "ALBUM"});
                 if (!alb.empty()) info.album = alb;
+                if (info.year.empty()) {
+                    std::string yr = getTagCaseInsensitive(d, {"date", "DATE", "year", "YEAR", "TYER", "TDRC"});
+                    static const std::regex kYearRe(R"(\b((?:1[89]|20)\d{2})\b)");
+                    std::smatch m;
+                    if (std::regex_search(yr, m, kYearRe)) {
+                        info.year = m[1].str();
+                    }
+                }
                 if (info.embedded_lyrics.empty()) {
                     info.embedded_lyrics = getTagCaseInsensitive(
                         d, {"lyrics", "LYRICS", "unsyncedlyrics", "UNSYNCEDLYRICS", "syncedlyrics", "SYNCEDLYRICS", "USLT"},
@@ -147,11 +167,181 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
         avformat_close_input(&fmt_ctx);
     }
 
+    if (info.codec.empty()) {
+        std::string ext = fs::path(file_path).extension().string();
+        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        info.codec = ext;
+    }
+
     if (info.bitrate <= 0 && info.file_size > 0 && info.duration > 0.0) {
         info.bitrate = static_cast<int64_t>(std::llround((info.file_size * 8.0) / info.duration));
     }
 
     return info;
+}
+
+namespace {
+
+constexpr size_t kMaxCoverArtBytes = 16 * 1024 * 1024;  // 16 MiB safety cap
+
+uint32_t readBe32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24)
+        | (static_cast<uint32_t>(p[1]) << 16)
+        | (static_cast<uint32_t>(p[2]) << 8)
+        | static_cast<uint32_t>(p[3]);
+}
+
+// Fast pure-C++ FLAC Type 6 PICTURE block extractor (fallback if FFmpeg skips header-only/unusual FLACs)
+std::vector<uint8_t> extractFlacPictureBlock(const std::string& file_path) {
+    std::ifstream f(file_path, std::ios::binary);
+    if (!f) return {};
+
+    char magic[4] = {};
+    if (!f.read(magic, 4) || std::string(magic, 4) != "fLaC") return {};
+
+    std::vector<uint8_t> fallback_pic;
+    while (f) {
+        uint8_t hdr[4] = {};
+        if (!f.read(reinterpret_cast<char*>(hdr), 4)) break;
+        const bool is_last = (hdr[0] & 0x80) != 0;
+        const uint8_t block_type = hdr[0] & 0x7F;
+        const uint32_t block_len = (static_cast<uint32_t>(hdr[1]) << 16)
+            | (static_cast<uint32_t>(hdr[2]) << 8)
+            | static_cast<uint32_t>(hdr[3]);
+
+        if (block_type == 6 && block_len > 32 && block_len <= kMaxCoverArtBytes) {
+            std::vector<uint8_t> buf(block_len);
+            if (f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(block_len))) {
+                size_t pos = 0;
+                if (pos + 8 <= buf.size()) {
+                    uint32_t pic_type = readBe32(buf.data() + pos);
+                    pos += 4;
+                    uint32_t mime_len = readBe32(buf.data() + pos);
+                    pos += 4;
+                    if (mime_len <= buf.size() - pos) {
+                        std::string mime_str(reinterpret_cast<const char*>(buf.data() + pos), mime_len);
+                        pos += mime_len;
+                        // RFC 9639 §8.8: MIME "-->" indicates an external URI reference, not embedded image bytes
+                        if (mime_str != "-->" && pos + 4 <= buf.size()) {
+                            uint32_t desc_len = readBe32(buf.data() + pos);
+                            pos += 4;
+                            if (desc_len <= buf.size() - pos) {
+                                pos += desc_len;
+                                // Skip width(4), height(4), depth(4), colors(4)
+                                if (pos + 20 <= buf.size()) {
+                                    pos += 16;
+                                    uint32_t data_len = readBe32(buf.data() + pos);
+                                    pos += 4;
+                                    if (data_len > 0 && data_len <= buf.size() - pos) {
+                                        std::vector<uint8_t> img(buf.begin() + static_cast<std::ptrdiff_t>(pos),
+                                                                 buf.begin() + static_cast<std::ptrdiff_t>(pos + data_len));
+                                        if (pic_type == 3) return img;  // Prefer Front Cover
+                                        if (fallback_pic.empty()) fallback_pic = std::move(img);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            f.seekg(static_cast<std::streamoff>(block_len), std::ios::cur);
+        }
+
+        if (is_last) break;
+    }
+    return fallback_pic;
+}
+
+std::vector<uint8_t> findSiblingCoverArt(const std::string& audio_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::path(audio_path).parent_path();
+    if (dir.empty()) dir = ".";
+    if (!fs::is_directory(dir, ec)) return {};
+
+    static const std::vector<std::string> kNames = {
+        "cover", "folder", "front", "album", "artwork", "thumb"
+    };
+    static const std::set<std::string> kImgExts = {".jpg", ".jpeg", ".png", ".webp"};
+
+    fs::path best_path;
+    int best_rank = 999;
+
+    for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator();
+         it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+        std::string ext = toLower(it->path().extension().string());
+        if (!kImgExts.count(ext)) continue;
+        std::string stem = toLower(it->path().stem().string());
+        for (int i = 0; i < static_cast<int>(kNames.size()); ++i) {
+            if (stem == kNames[i] && i < best_rank) {
+                best_rank = i;
+                best_path = it->path();
+                break;
+            }
+        }
+    }
+
+    if (best_path.empty()) return {};
+    auto sz = fs::file_size(best_path, ec);
+    if (ec || sz == 0 || sz > kMaxCoverArtBytes) return {};
+
+    std::ifstream f(best_path, std::ios::binary);
+    if (!f) return {};
+    std::vector<uint8_t> data(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(sz))) {
+        return {};
+    }
+    return data;
+}
+
+}  // namespace
+
+std::vector<uint8_t> extractCoverArtBytes(const std::string& file_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (file_path.empty() || !fs::is_regular_file(file_path, ec)) {
+        return {};
+    }
+
+    // 1. FFmpeg embedded cover art (FLAC, MP3 ID3v2 APIC, M4A, OGG, OPUS, etc.)
+    // Prefer Front Cover when multiple attached_pic streams exist.
+    AVFormatContext* fmt_ctx = nullptr;
+    if (avformat_open_input(&fmt_ctx, file_path.c_str(), nullptr, nullptr) == 0) {
+        std::vector<uint8_t> front_art;
+        std::vector<uint8_t> fallback_art;
+        for (unsigned int i = 0; i < fmt_ctx->nb_streams; ++i) {
+            AVStream* st = fmt_ctx->streams[i];
+            if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+                st->attached_pic.data != nullptr &&
+                st->attached_pic.size > 0 &&
+                static_cast<size_t>(st->attached_pic.size) <= kMaxCoverArtBytes) {
+                std::string comment = toLower(getTagCaseInsensitive(st->metadata, {"comment", "title"}));
+                if (comment.find("front") != std::string::npos) {
+                    front_art.assign(st->attached_pic.data, st->attached_pic.data + st->attached_pic.size);
+                    break;
+                }
+                if (fallback_art.empty()) {
+                    fallback_art.assign(st->attached_pic.data, st->attached_pic.data + st->attached_pic.size);
+                }
+            }
+        }
+        avformat_close_input(&fmt_ctx);
+        if (!front_art.empty()) return front_art;
+        if (!fallback_art.empty()) return fallback_art;
+    }
+
+    // 2. Direct FLAC Type 6 PICTURE block parser fallback
+    auto flac_pic = extractFlacPictureBlock(file_path);
+    if (!flac_pic.empty()) return flac_pic;
+
+    // 3. Sibling folder artwork fallback (cover.jpg, folder.png, front.jpg, etc.)
+    return findSiblingCoverArt(file_path);
 }
 
 std::vector<std::string> scanPathsRecursively(const std::vector<std::string>& paths) {
@@ -188,6 +378,37 @@ std::string formatSeconds(double seconds) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
     return std::string(buf);
+}
+
+std::string formatFileSize(int64_t bytes) {
+    if (bytes <= 0) return "—";
+    char buf[64];
+    if (bytes < 1024) {
+        std::snprintf(buf, sizeof(buf), "%lld B", static_cast<long long>(bytes));
+        return buf;
+    }
+    double kb = bytes / 1024.0;
+    if (kb < 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", kb);
+        return buf;
+    }
+    double mb = kb / 1024.0;
+    if (mb < 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", mb);
+        return buf;
+    }
+    double gb = mb / 1024.0;
+    std::snprintf(buf, sizeof(buf), "%.2f GB", gb);
+    return buf;
+}
+
+std::string formatChannelLayout(int channels) {
+    if (channels <= 0) return "—";
+    if (channels == 1) return "Mono";
+    if (channels == 2) return "Stereo";
+    if (channels == 6) return "5.1";
+    if (channels == 8) return "7.1";
+    return std::to_string(channels) + " ch";
 }
 
 namespace {

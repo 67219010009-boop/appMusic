@@ -79,10 +79,79 @@ PlaylistTableWidget::PlaylistTableWidget(QWidget* parent) : QTableWidget(0, 4, p
     setDragEnabled(true);
     setAcceptDrops(true);
     viewport()->setAcceptDrops(true);
+    setMouseTracking(true);
+    viewport()->setMouseTracking(true);
     setDropIndicatorShown(false);  // We paint our own crisp luminous insertion bar
     setDragDropOverwriteMode(false);
     setDragDropMode(QAbstractItemView::DragDrop);
     setDefaultDropAction(Qt::CopyAction);
+
+    hover_timer_ = new QTimer(this);
+    hover_timer_->setSingleShot(true);
+    connect(hover_timer_, &QTimer::timeout, this, [this]() {
+        if (pending_hover_row_ >= 0 && pending_hover_row_ < rowCount()) {
+            shown_hover_row_ = pending_hover_row_;
+            emit rowHovered(pending_hover_row_, pending_hover_pos_);
+        }
+    });
+
+    if (auto* sb = verticalScrollBar()) {
+        connect(sb, &QScrollBar::valueChanged, this, [this]() { cancelHover(); });
+    }
+}
+
+bool PlaylistTableWidget::viewportEvent(QEvent* event) {
+    if (event->type() == QEvent::Leave || event->type() == QEvent::HoverLeave) {
+        cancelHover();
+    }
+    return QTableWidget::viewportEvent(event);
+}
+
+void PlaylistTableWidget::cancelHover() {
+    hover_timer_->stop();
+    pending_hover_row_ = -1;
+    if (shown_hover_row_ != -1) {
+        shown_hover_row_ = -1;
+        emit rowHoverCleared();
+    }
+}
+
+void PlaylistTableWidget::mouseMoveEvent(QMouseEvent* event) {
+    if (event->buttons() != Qt::NoButton) {
+        cancelHover();
+        QTableWidget::mouseMoveEvent(event);
+        return;
+    }
+
+    QPoint vp_pos = event->position().toPoint();
+    int row = indexAt(vp_pos).row();
+    if (row < 0 || row >= rowCount()) {
+        cancelHover();
+    } else {
+        pending_hover_pos_ = vp_pos;
+        if (row != pending_hover_row_) {
+            pending_hover_row_ = row;
+            // Fast 70ms switch when already hovering another row; 220ms initial delay
+            hover_timer_->start(shown_hover_row_ >= 0 ? 70 : 220);
+        }
+    }
+
+    QTableWidget::mouseMoveEvent(event);
+}
+
+void PlaylistTableWidget::mousePressEvent(QMouseEvent* event) {
+    cancelHover();
+    QTableWidget::mousePressEvent(event);
+}
+
+void PlaylistTableWidget::leaveEvent(QEvent* event) {
+    cancelHover();
+    QTableWidget::leaveEvent(event);
+}
+
+void PlaylistTableWidget::wheelEvent(QWheelEvent* event) {
+    cancelHover();
+    QTableWidget::wheelEvent(event);
 }
 
 int PlaylistTableWidget::computeInsertRowForPos(const QPoint& pos) const {
@@ -134,6 +203,7 @@ void PlaylistTableWidget::paintEvent(QPaintEvent* event) {
 }
 
 void PlaylistTableWidget::dragEnterEvent(QDragEnterEvent* event) {
+    cancelHover();
     if (event->source() == this || event->mimeData()->hasUrls()) {
         event->setDropAction(Qt::CopyAction);
         event->accept();

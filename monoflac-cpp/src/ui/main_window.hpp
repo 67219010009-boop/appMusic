@@ -15,6 +15,7 @@
 #include "core/playlist_store.hpp"
 #include "ui/eq_panel.hpp"
 #include "ui/lyrics_view.hpp"
+#include "ui/track_hover_card.hpp"
 #include "ui/widgets.hpp"
 
 namespace monoflac {
@@ -32,6 +33,7 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
 private:
@@ -102,6 +104,7 @@ private:
     QSplitter* splitter_ = nullptr;
     PlaylistTableWidget* table_ = nullptr;
     LyricsView* lyrics_view_ = nullptr;
+    TrackHoverCard* hover_card_ = nullptr;
 
     // EQ drawer
     EqPanel* eq_panel_ = nullptr;

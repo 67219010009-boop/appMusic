@@ -11,6 +11,8 @@ struct TrackInfo {
     std::string title;
     std::string artist;
     std::string album;
+    std::string year;
+    std::string codec;
     std::string embedded_lyrics;
     double duration = 0.0;
     int sample_rate = 0;
@@ -25,11 +27,14 @@ struct TrackInfo {
 
 bool isSupportedAudioFile(const std::string& path);
 TrackInfo extractTrackInfo(const std::string& file_path);
+std::vector<uint8_t> extractCoverArtBytes(const std::string& file_path);
 std::vector<std::string> scanPathsRecursively(const std::vector<std::string>& paths);
 std::vector<std::string> parseClipboardPaths(
     const std::vector<std::string>& url_strings,
     const std::string& gnome_copied_files,
     const std::string& plain_text);
 std::string formatSeconds(double seconds);
+std::string formatFileSize(int64_t bytes);
+std::string formatChannelLayout(int channels);
 
 }  // namespace monoflac

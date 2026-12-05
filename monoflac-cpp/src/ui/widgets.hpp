@@ -5,9 +5,12 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QMouseEvent>
+#include <QPoint>
 #include <QSlider>
 #include <QStringList>
 #include <QTableWidget>
+#include <QTimer>
+#include <QWheelEvent>
 
 namespace monoflac {
 
@@ -45,13 +48,21 @@ class PlaylistTableWidget : public QTableWidget {
 
 public:
     explicit PlaylistTableWidget(QWidget* parent = nullptr);
+    void cancelHover();
 
 signals:
     void rowMoved(int from_row, int to_row);
     void filesDroppedAt(const QStringList& paths, int insert_row);
+    void rowHovered(int row, const QPoint& viewport_pos);
+    void rowHoverCleared();
 
 protected:
+    bool viewportEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
     void dragLeaveEvent(QDragLeaveEvent* event) override;
@@ -62,6 +73,10 @@ private:
     void clearDropIndicator();
 
     int drop_insert_row_ = -1;
+    QTimer* hover_timer_ = nullptr;
+    int pending_hover_row_ = -1;
+    int shown_hover_row_ = -1;
+    QPoint pending_hover_pos_;
 };
 
 }  // namespace monoflac

@@ -11,7 +11,7 @@ BUILD_DIR := build
 TARGET := monoflac
 TEST_TARGET := $(BUILD_DIR)/test_core
 
-MOC_HEADERS := src/core/mpris.hpp src/ui/eq_panel.hpp src/ui/lyrics_view.hpp src/ui/widgets.hpp src/ui/main_window.hpp
+MOC_HEADERS := src/core/mpris.hpp src/ui/eq_panel.hpp src/ui/lyrics_view.hpp src/ui/track_hover_card.hpp src/ui/widgets.hpp src/ui/main_window.hpp
 MOC_SRCS := $(patsubst src/%.hpp,$(BUILD_DIR)/moc_%.cpp,$(MOC_HEADERS))
 
 SRCS := \
@@ -24,12 +24,13 @@ SRCS := \
 	src/core/mpris.cpp \
 	src/ui/eq_panel.cpp \
 	src/ui/lyrics_view.cpp \
+	src/ui/track_hover_card.cpp \
 	src/ui/widgets.cpp \
 	src/ui/main_window.cpp
 
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SRCS)) $(patsubst $(BUILD_DIR)/%.cpp,$(BUILD_DIR)/%.o,$(MOC_SRCS))
 
-.PHONY: all clean test
+.PHONY: all clean test install uninstall
 
 all: $(TARGET)
 
@@ -54,6 +55,38 @@ test: $(TEST_TARGET)
 $(TEST_TARGET): tests/test_core.cpp src/core/equalizer.cpp src/core/lrc_parser.cpp src/core/metadata.cpp src/core/playlist_store.cpp src/core/audio_engine.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -fPIC -Isrc $(shell pkg-config --cflags $(CORE_PKGS)) $^ -o $@ $(shell pkg-config --libs $(CORE_PKGS)) -lpthread
+
+install: $(TARGET)
+	install -Dm755 $(TARGET) "$(HOME)/.local/bin/monoflac"
+	install -Dm644 ../monoflac.svg "$(HOME)/.local/share/icons/hicolor/scalable/apps/monoflac.svg"
+	@if [ -f ../monoflac.png ]; then install -Dm644 ../monoflac.png "$(HOME)/.local/share/icons/hicolor/128x128/apps/monoflac.png"; fi
+	@mkdir -p "$(HOME)/.local/share/applications"
+	@printf '%s\n' \
+		'[Desktop Entry]' \
+		'Version=1.0' \
+		'Type=Application' \
+		'Name=MonoFLAC' \
+		'GenericName=Lossless Audio Player' \
+		'Comment=Minimalist Lossless Audio Player with 10-Band EQ and Synced Lyrics' \
+		"Exec=$(HOME)/.local/bin/monoflac %F" \
+		'Icon=monoflac' \
+		'Categories=AudioVideo;Audio;Player;' \
+		'Keywords=music;audio;flac;player;eq;lossless;' \
+		'MimeType=audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/ogg;audio/mpeg;audio/mp4;audio/opus;' \
+		'Terminal=false' \
+		'StartupNotify=true' \
+		'StartupWMClass=monoflac' \
+		> "$(HOME)/.local/share/applications/monoflac.desktop"
+	@chmod 644 "$(HOME)/.local/share/applications/monoflac.desktop"
+	@update-desktop-database "$(HOME)/.local/share/applications" 2>/dev/null || true
+	@gtk-update-icon-cache -f -t "$(HOME)/.local/share/icons/hicolor" 2>/dev/null || true
+
+uninstall:
+	rm -f "$(HOME)/.local/bin/monoflac" \
+		"$(HOME)/.local/share/applications/monoflac.desktop" \
+		"$(HOME)/.local/share/icons/hicolor/scalable/apps/monoflac.svg" \
+		"$(HOME)/.local/share/icons/hicolor/128x128/apps/monoflac.png"
+	@update-desktop-database "$(HOME)/.local/share/applications" 2>/dev/null || true
 
 clean:
 	rm -rf $(BUILD_DIR) $(TARGET)

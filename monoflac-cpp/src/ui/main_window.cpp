@@ -287,6 +287,8 @@ void MainWindow::buildUi() {
     tab_bar_->setDrawBase(false);
     connect(tab_bar_, &QTabBar::currentChanged, this, [this](int idx) {
         if (syncing_tabs_ || idx < 0) return;
+        if (table_) table_->cancelHover();
+        if (hover_card_) hover_card_->hideCard();
         std::string name = tab_bar_->tabText(idx).toStdString();
         store_.setActivePlaylist(name);
         loadActivePlaylistTable();
@@ -429,6 +431,8 @@ void MainWindow::buildUi() {
     table_->setColumnWidth(3, 66);
 
     connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        table_->cancelHover();
+        if (hover_card_) hover_card_->hideCard();
         playTrackAtIndex(row, store_.activePlaylistName());
     });
     connect(table_, &PlaylistTableWidget::rowMoved, this, &MainWindow::moveTrackInActivePlaylist);
@@ -438,8 +442,45 @@ void MainWindow::buildUi() {
         insertPathsAtRow(vec, insert_row, false);
     });
 
+    hover_card_ = new TrackHoverCard(this);
+    connect(table_, &PlaylistTableWidget::rowHovered, this, [this](int row, const QPoint& viewport_pos) {
+        if (!isActiveWindow() || !isVisible()) {
+            table_->cancelHover();
+            hover_card_->hideCard();
+            return;
+        }
+        auto& list = store_.tracksMut();
+        if (row < 0 || row >= static_cast<int>(list.size())) {
+            hover_card_->hideCard();
+            return;
+        }
+        TrackInfo& track = list[row];
+        if (track.codec.empty() || track.file_size <= 0) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(track.path, ec)) {
+                TrackInfo probed = extractTrackInfo(track.path);
+                if (track.codec.empty()) track.codec = probed.codec;
+                if (track.year.empty()) track.year = probed.year;
+                if (track.file_size <= 0) track.file_size = probed.file_size;
+                if (track.bitrate <= 0) track.bitrate = probed.bitrate;
+                if (track.sample_rate <= 0) track.sample_rate = probed.sample_rate;
+                if (track.bit_depth <= 0) track.bit_depth = probed.bit_depth;
+                if (probed.channels > 0) track.channels = probed.channels;
+                if (track.duration <= 0.0) track.duration = probed.duration;
+                if (track.album.empty() || track.album == "Unknown Album") track.album = probed.album;
+            }
+        }
+        QPoint anchor_in_window = table_->viewport()->mapTo(this, viewport_pos);
+        hover_card_->showForTrack(track, anchor_in_window);
+    });
+    connect(table_, &PlaylistTableWidget::rowHoverCleared, this, [this]() {
+        if (hover_card_) hover_card_->hideCard();
+    });
+
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(table_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        table_->cancelHover();
+        if (hover_card_) hover_card_->hideCard();
         QMenu menu(this);
         int clicked_row = table_->indexAt(pos).row();
         if (clicked_row >= 0) {
@@ -592,6 +633,8 @@ void MainWindow::refreshPlaylistTabs() {
 }
 
 void MainWindow::loadActivePlaylistTable() {
+    if (table_) table_->cancelHover();
+    if (hover_card_) hover_card_->hideCard();
     const auto& list = store_.tracks();
     table_->setRowCount(static_cast<int>(list.size()));
     bool is_playing_pl = (store_.activePlaylistName() == playing_playlist_);
@@ -1057,7 +1100,17 @@ void MainWindow::dropEvent(QDropEvent* event) {
     }
 }
 
+void MainWindow::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::ActivationChange && !isActiveWindow()) {
+        if (table_) table_->cancelHover();
+        if (hover_card_) hover_card_->hideCard();
+    }
+    QMainWindow::changeEvent(event);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (table_) table_->cancelHover();
+    if (hover_card_) hover_card_->hideCard();
     engine_.stop();
     if (mpris_) mpris_->stop();
     store_.save();

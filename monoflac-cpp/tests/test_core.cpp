@@ -141,12 +141,117 @@ void testMetadataFormatSpec() {
     t.bit_depth = 24;
     t.sample_rate = 96000;
     t.bitrate = 2854000;
+    t.file_size = 50331648;  // 48.0 MiB
+    t.channels = 2;
+    t.codec = "FLAC";
+    t.year = "2024";
     std::string spec = t.formatSpec();
     assert(spec.find("HI-RES") == std::string::npos);
     assert(spec.find("24-bit / 96.0 kHz") != std::string::npos);
     assert(spec.find("2854 kbps") != std::string::npos);
     assert(formatSeconds(125.0) == "02:05");
+
+    assert(formatFileSize(0) == "—");
+    assert(formatFileSize(512) == "512 B");
+    assert(formatFileSize(2048) == "2.0 KB");
+    assert(formatFileSize(50331648) == "48.0 MB");
+    assert(formatFileSize(1610612736) == "1.50 GB");
+
+    assert(formatChannelLayout(1) == "Mono");
+    assert(formatChannelLayout(2) == "Stereo");
+    assert(formatChannelLayout(6) == "5.1");
+    assert(formatChannelLayout(4) == "4 ch");
     std::cout << "[PASS] testMetadataFormatSpec\n";
+}
+
+void testCoverArtExtractionAndSiblingFallback() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "monoflac_cover_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // 1. Minimal valid 1x1 PNG bytes
+    const std::vector<uint8_t> kTinyPng = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82
+    };
+
+    // Build a minimal FLAC with STREAMINFO + Type 6 PICTURE block containing kTinyPng
+    auto writeBe32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+
+    std::vector<uint8_t> flac = {'f', 'L', 'a', 'C'};
+    // STREAMINFO block header (type 0, not last, len 34)
+    flac.insert(flac.end(), {0x00, 0x00, 0x00, 34});
+    // 34 bytes of STREAMINFO: 44100 Hz, 2 ch, 16-bit, 44100 samples
+    uint64_t packed = (static_cast<uint64_t>(44100) << 44)
+        | (static_cast<uint64_t>(1) << 41)
+        | (static_cast<uint64_t>(15) << 36)
+        | 44100ULL;
+    for (int i = 0; i < 10; ++i) flac.push_back(0);
+    for (int i = 7; i >= 0; --i) flac.push_back(static_cast<uint8_t>((packed >> (i * 8)) & 0xFF));
+    for (int i = 0; i < 16; ++i) flac.push_back(0);
+
+    // PICTURE block payload (type 6)
+    std::vector<uint8_t> pic;
+    writeBe32(pic, 3);  // Cover (front)
+    std::string mime = "image/png";
+    writeBe32(pic, static_cast<uint32_t>(mime.size()));
+    pic.insert(pic.end(), mime.begin(), mime.end());
+    writeBe32(pic, 0);  // description len
+    writeBe32(pic, 1);  // width
+    writeBe32(pic, 1);  // height
+    writeBe32(pic, 24); // depth
+    writeBe32(pic, 0);  // colors
+    writeBe32(pic, static_cast<uint32_t>(kTinyPng.size()));
+    pic.insert(pic.end(), kTinyPng.begin(), kTinyPng.end());
+
+    // PICTURE block header (is_last=1 | type 6 = 0x86)
+    uint32_t plen = static_cast<uint32_t>(pic.size());
+    flac.push_back(0x86);
+    flac.push_back(static_cast<uint8_t>((plen >> 16) & 0xFF));
+    flac.push_back(static_cast<uint8_t>((plen >> 8) & 0xFF));
+    flac.push_back(static_cast<uint8_t>(plen & 0xFF));
+    flac.insert(flac.end(), pic.begin(), pic.end());
+
+    fs::path embedded_flac = dir / "embedded.flac";
+    {
+        std::ofstream out(embedded_flac, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(flac.data()), static_cast<std::streamsize>(flac.size()));
+    }
+
+    auto extracted = extractCoverArtBytes(embedded_flac.string());
+    assert(extracted == kTinyPng);
+
+    // 2. Sibling folder fallback (Folder.PNG) when audio file has no embedded art
+    fs::path sub = dir / "album_folder";
+    fs::create_directories(sub);
+    fs::path wav_file = sub / "track.wav";
+    writeTestWavFile(wav_file.string(), 1, 44100);
+    fs::path cover_file = sub / "Folder.PNG";
+    {
+        std::ofstream out(cover_file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(kTinyPng.data()), static_cast<std::streamsize>(kTinyPng.size()));
+    }
+    auto sibling_art = extractCoverArtBytes(wav_file.string());
+    assert(sibling_art == kTinyPng);
+
+    // 3. No art & nonexistent file return empty cleanly
+    assert(extractCoverArtBytes((dir / "does_not_exist.flac").string()).empty());
+
+    fs::remove_all(dir);
+    std::cout << "[PASS] testCoverArtExtractionAndSiblingFallback\n";
 }
 
 void testPlaylistStoreReorderAndPersistence() {
@@ -362,6 +467,7 @@ int main() {
     testEqualizerBypassAndResponse();
     testLrcParserAndEmbeddedFallback();
     testMetadataFormatSpec();
+    testCoverArtExtractionAndSiblingFallback();
     testPlaylistStoreReorderAndPersistence();
     testClipboardPathParsing();
     testPipeWireSinkParsing();
