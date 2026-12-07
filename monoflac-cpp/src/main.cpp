@@ -1,5 +1,7 @@
 #include <QApplication>
+#include <QFont>
 #include <QIcon>
+#include <QSize>
 #include <QUrl>
 #include <cstdlib>
 #include <filesystem>
@@ -14,26 +16,36 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("MonoFLAC"));
     app.setOrganizationName(QStringLiteral("MonoFLAC"));
     app.setDesktopFileName(QStringLiteral("monoflac"));
-    app.setStyleSheet(QString::fromUtf8(monoflac::kAudaciousMonochromeQss));
 
-    // Set window icon from installed icon theme or local files
+    QFont default_font(QStringLiteral("Inter"));
+    default_font.setPixelSize(12);
+    app.setFont(default_font);
+
+    monoflac::theme::applySleekDarkPalette(app);
+    app.setStyleSheet(QString::fromUtf8(monoflac::kSleekDarkQss));
+
+    // Set window icon from repo/local assets first, then installed icon theme
     std::string app_dir = QCoreApplication::applicationDirPath().toStdString();
     const char* home_env = std::getenv("HOME");
     std::string home_dir = home_env ? std::string(home_env) : std::string();
     std::error_code ec;
     bool icon_set = false;
     for (const std::string& icon_path : {
-             home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/scalable/apps/monoflac.svg"),
-             home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/128x128/apps/monoflac.png"),
-             std::string("monoflac.svg"),
              app_dir + "/../monoflac.svg",
              app_dir + "/monoflac.svg",
+             std::string("monoflac.svg"),
+             app_dir + "/../monoflac.png",
+             app_dir + "/monoflac.png",
              std::string("monoflac.png"),
-             app_dir + "/../monoflac.png"}) {
+             home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/scalable/apps/monoflac.svg"),
+             home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/128x128/apps/monoflac.png")}) {
         if (!icon_path.empty() && std::filesystem::is_regular_file(icon_path, ec)) {
-            app.setWindowIcon(QIcon(QString::fromStdString(icon_path)));
-            icon_set = true;
-            break;
+            QIcon candidate(QString::fromStdString(icon_path));
+            if (!candidate.pixmap(QSize(64, 64)).isNull()) {
+                app.setWindowIcon(candidate);
+                icon_set = true;
+                break;
+            }
         }
     }
     if (!icon_set) {

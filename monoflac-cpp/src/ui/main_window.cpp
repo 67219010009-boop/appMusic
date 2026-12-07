@@ -8,38 +8,71 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QDialog>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QShortcut>
+#include <QSizePolicy>
 #include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include "core/lrc_parser.hpp"
 #include "core/metadata.hpp"
+#include "ui/icons.hpp"
+#include "ui/theme.hpp"
 
 namespace monoflac {
 
 namespace {
+
 QFrame* makeVDivider(QWidget* parent) {
     auto* f = new QFrame(parent);
     f->setObjectName(QStringLiteral("vSep"));
-    f->setFrameShape(QFrame::VLine);
+    f->setFrameShape(QFrame::NoFrame);
+    f->setFixedWidth(1);
     return f;
 }
+
+QFrame* makeHDivider(QWidget* parent) {
+    auto* f = new QFrame(parent);
+    f->setObjectName(QStringLiteral("hSep"));
+    f->setFrameShape(QFrame::NoFrame);
+    f->setFixedHeight(1);
+    return f;
+}
+
+void repolish(QWidget* w) {
+    if (!w || !w->style()) return;
+    w->style()->unpolish(w);
+    w->style()->polish(w);
+    w->update();
+}
+
+void configureBarButton(QPushButton* btn, const char* variant = nullptr) {
+    btn->setFocusPolicy(Qt::NoFocus);
+    btn->setCursor(Qt::PointingHandCursor);
+    if (variant) {
+        btn->setProperty("variant", QString::fromLatin1(variant));
+    }
+}
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle(QStringLiteral("MonoFLAC"));
-    resize(980, 640);
+    resize(1020, 660);
+    setMinimumSize(780, 480);
     setAcceptDrops(true);
 
     playing_playlist_ = store_.activePlaylistName();
@@ -48,6 +81,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     AppSettings settings = store_.loadSettings();
     pre_mute_vol_ = settings.volume > 0.0 ? settings.volume : 0.5;
     output_label_ = settings.output_label.empty() ? "Auto" : settings.output_label;
+    output_is_dac_ = (settings.output_device != "default" && !settings.output_device.empty()) ||
+                     (output_label_.find("DAC") != std::string::npos);
+
     engine_.setVolume(settings.volume);
     engine_.setOutputDevice(settings.output_device);
     engine_.equalizer().setPreamp(settings.eq_preamp);
@@ -57,11 +93,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     buildUi();
     setupShortcuts();
 
-    btn_dac_->setText(QStringLiteral("OUT: ") + QString::fromStdString(output_label_) + QStringLiteral(" ▾"));
+    updateDacButtonUi(output_is_dac_);
+    const int initial_vol = static_cast<int>(std::llround(settings.volume * 100.0));
     {
         QSignalBlocker block_vol(vol_slider_);
-        vol_slider_->setValue(static_cast<int>(std::llround(settings.volume * 100.0)));
+        vol_slider_->setValue(initial_vol);
     }
+    updateVolumeUi(initial_vol);
+    updatePlayPauseUi(PlaybackState::Stopped);
     eq_panel_->setState(settings.eq_enabled, settings.eq_preamp, settings.eq_bands, settings.eq_preset);
 
     refreshPlaylistTabs();
@@ -84,16 +123,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         const uint64_t gen = engine_.playbackGeneration();
         QMetaObject::invokeMethod(this, [this, st, gen]() {
             if (gen != engine_.playbackGeneration()) return;
+            updatePlayPauseUi(st);
             if (st == PlaybackState::Playing) {
-                btn_play_pause_->setText(QStringLiteral("||"));
                 if (!clock_timer_->isActive()) clock_timer_->start();
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
             } else if (st == PlaybackState::Paused) {
-                btn_play_pause_->setText(QStringLiteral("▶"));
                 clock_timer_->stop();
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Paused"));
             } else {
-                btn_play_pause_->setText(QStringLiteral("▶"));
                 clock_timer_->stop();
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Stopped"));
             }
@@ -102,7 +139,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     engine_.setOnError([this](const std::string& msg) {
         QMetaObject::invokeMethod(this, [this, msg]() {
-            lbl_now_playing_->setText(QStringLiteral("Audio error: ") + QString::fromStdString(msg));
+            setNowPlayingText(QStringLiteral("Audio error: ") + QString::fromStdString(msg), true);
         }, Qt::QueuedConnection);
     });
 
@@ -111,7 +148,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         QMetaObject::invokeMethod(this, [this, gen]() {
             if (gen != engine_.playbackGeneration()) return;
             output_label_ = "Auto";
-            btn_dac_->setText(QStringLiteral("OUT: Auto ▾"));
+            output_is_dac_ = false;
+            updateDacButtonUi(false);
             saveAllSettings();
         }, Qt::QueuedConnection);
     });
@@ -152,44 +190,65 @@ void MainWindow::buildUi() {
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    // 1. Elevated Top Transport Deck
+    // -------------------------------------------------------------------------
+    // 1. Sleek Top Transport Deck (4 organized clusters)
+    // -------------------------------------------------------------------------
     auto* top_bar = new QWidget(central);
     top_bar->setObjectName(QStringLiteral("topBar"));
     auto* top_layout = new QHBoxLayout(top_bar);
-    top_layout->setContentsMargins(10, 7, 10, 7);
-    top_layout->setSpacing(5);
+    top_layout->setContentsMargins(14, 10, 14, 10);
+    top_layout->setSpacing(8);
 
-    btn_prev_ = new QPushButton(QStringLiteral("|<"), top_bar);
-    btn_prev_->setFocusPolicy(Qt::NoFocus);
+    // Cluster 1: Transport Controls
+    auto* transport_layout = new QHBoxLayout();
+    transport_layout->setContentsMargins(0, 0, 0, 0);
+    transport_layout->setSpacing(4);
+
+    btn_prev_ = new QPushButton(top_bar);
+    configureBarButton(btn_prev_, "icon");
+    btn_prev_->setFixedSize(32, 32);
+    btn_prev_->setIcon(icons::icon(IconId::Prev, theme::textPrimary(), 16));
+    btn_prev_->setIconSize(QSize(16, 16));
     btn_prev_->setToolTip(QStringLiteral("Previous track (or restart if > 5s)"));
     connect(btn_prev_, &QPushButton::clicked, this, &MainWindow::playPrevious);
-    top_layout->addWidget(btn_prev_);
+    transport_layout->addWidget(btn_prev_);
 
-    btn_play_pause_ = new QPushButton(QStringLiteral("▶"), top_bar);
+    btn_play_pause_ = new QPushButton(top_bar);
     btn_play_pause_->setObjectName(QStringLiteral("playPauseBtn"));
-    btn_play_pause_->setFocusPolicy(Qt::NoFocus);
+    configureBarButton(btn_play_pause_);
+    btn_play_pause_->setFixedSize(36, 36);
+    btn_play_pause_->setIcon(icons::icon(IconId::Play, theme::textPrimary(), 16));
+    btn_play_pause_->setIconSize(QSize(16, 16));
     btn_play_pause_->setToolTip(QStringLiteral("Play / Pause (Space)"));
     connect(btn_play_pause_, &QPushButton::clicked, this, &MainWindow::togglePlayPause);
-    top_layout->addWidget(btn_play_pause_);
+    transport_layout->addWidget(btn_play_pause_);
 
-    btn_stop_ = new QPushButton(QStringLiteral("■"), top_bar);
-    btn_stop_->setFocusPolicy(Qt::NoFocus);
-    btn_stop_->setToolTip(QStringLiteral("Stop"));
+    btn_stop_ = new QPushButton(top_bar);
+    configureBarButton(btn_stop_, "icon");
+    btn_stop_->setFixedSize(32, 32);
+    btn_stop_->setIcon(icons::icon(IconId::Stop, theme::textSecondary(), 14));
+    btn_stop_->setIconSize(QSize(14, 14));
+    btn_stop_->setToolTip(QStringLiteral("Stop playback"));
     connect(btn_stop_, &QPushButton::clicked, this, &MainWindow::stopPlayback);
-    top_layout->addWidget(btn_stop_);
+    transport_layout->addWidget(btn_stop_);
 
-    btn_next_ = new QPushButton(QStringLiteral(">|"), top_bar);
-    btn_next_->setFocusPolicy(Qt::NoFocus);
+    btn_next_ = new QPushButton(top_bar);
+    configureBarButton(btn_next_, "icon");
+    btn_next_->setFixedSize(32, 32);
+    btn_next_->setIcon(icons::icon(IconId::Next, theme::textPrimary(), 16));
+    btn_next_->setIconSize(QSize(16, 16));
     btn_next_->setToolTip(QStringLiteral("Next track"));
     connect(btn_next_, &QPushButton::clicked, this, [this]() { playNext(false); });
-    top_layout->addWidget(btn_next_);
+    transport_layout->addWidget(btn_next_);
 
+    top_layout->addLayout(transport_layout);
     top_layout->addWidget(makeVDivider(top_bar));
 
-    // Click-to-seek + Drag-to-seek bar
+    // Cluster 2: Seek Scrubber & Tabular Timestamps
     lbl_elapsed_ = new QLabel(QStringLiteral("00:00"), top_bar);
     lbl_elapsed_->setObjectName(QStringLiteral("timeLabel"));
-    lbl_elapsed_->setContentsMargins(4, 0, 2, 0);
+    lbl_elapsed_->setMinimumWidth(42);
+    lbl_elapsed_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     top_layout->addWidget(lbl_elapsed_);
 
     seek_slider_ = new ClickSeekSlider(Qt::Horizontal, top_bar);
@@ -212,74 +271,88 @@ void MainWindow::buildUi() {
 
     lbl_total_ = new QLabel(QStringLiteral("00:00"), top_bar);
     lbl_total_->setObjectName(QStringLiteral("timeLabel"));
-    lbl_total_->setContentsMargins(2, 0, 4, 0);
+    lbl_total_->setMinimumWidth(42);
+    lbl_total_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     top_layout->addWidget(lbl_total_);
 
     top_layout->addWidget(makeVDivider(top_bar));
 
-    // Compact Volume Controls (click-to-jump + +/- buttons)
-    auto* lbl_vol = new QLabel(QStringLiteral("VOL"), top_bar);
-    lbl_vol->setObjectName(QStringLiteral("timeLabel"));
-    top_layout->addWidget(lbl_vol);
-
-    btn_vol_down_ = new QPushButton(QStringLiteral("-"), top_bar);
-    btn_vol_down_->setFocusPolicy(Qt::NoFocus);
-    btn_vol_down_->setFixedWidth(24);
-    connect(btn_vol_down_, &QPushButton::clicked, this, [this]() { adjustVolume(-0.05); });
-    top_layout->addWidget(btn_vol_down_);
+    // Cluster 3: Volume (Mute Icon + Slider + Numeric %)
+    btn_mute_ = new QPushButton(top_bar);
+    configureBarButton(btn_mute_, "icon");
+    btn_mute_->setFixedSize(30, 30);
+    btn_mute_->setIconSize(QSize(16, 16));
+    btn_mute_->setToolTip(QStringLiteral("Mute / Unmute"));
+    connect(btn_mute_, &QPushButton::clicked, this, &MainWindow::toggleMute);
+    top_layout->addWidget(btn_mute_);
 
     vol_slider_ = new ClickSeekSlider(Qt::Horizontal, top_bar);
     vol_slider_->setRange(0, 100);
     vol_slider_->setValue(100);
-    vol_slider_->setFixedWidth(84);
+    vol_slider_->setFixedWidth(94);
+    vol_slider_->setToolTip(QStringLiteral("Volume"));
     connect(vol_slider_, &QSlider::valueChanged, this, [this](int val) {
         engine_.setVolume(val / 100.0);
+        updateVolumeUi(val);
     });
     connect(vol_slider_, &ClickSeekSlider::seekCommitted, this, [this](int) {
         saveAllSettings();
     });
     top_layout->addWidget(vol_slider_);
 
-    btn_vol_up_ = new QPushButton(QStringLiteral("+"), top_bar);
-    btn_vol_up_->setFocusPolicy(Qt::NoFocus);
-    btn_vol_up_->setFixedWidth(24);
-    connect(btn_vol_up_, &QPushButton::clicked, this, [this]() { adjustVolume(0.05); });
-    top_layout->addWidget(btn_vol_up_);
+    lbl_vol_pct_ = new QLabel(QStringLiteral("100%"), top_bar);
+    lbl_vol_pct_->setObjectName(QStringLiteral("timeLabel"));
+    lbl_vol_pct_->setFixedWidth(34);
+    lbl_vol_pct_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    top_layout->addWidget(lbl_vol_pct_);
 
     top_layout->addWidget(makeVDivider(top_bar));
 
+    // Cluster 4: View Toggles & About/Shortcuts
     btn_eq_toggle_ = new QPushButton(QStringLiteral("EQ"), top_bar);
-    btn_eq_toggle_->setFocusPolicy(Qt::NoFocus);
+    configureBarButton(btn_eq_toggle_);
+    btn_eq_toggle_->setIconSize(QSize(15, 15));
     btn_eq_toggle_->setToolTip(QStringLiteral("Show / Hide 10-Band Equalizer"));
     connect(btn_eq_toggle_, &QPushButton::clicked, this, [this]() {
         bool vis = !eq_panel_->isVisible();
         eq_panel_->setVisible(vis);
-        btn_eq_toggle_->setProperty("active", vis);
-        btn_eq_toggle_->style()->unpolish(btn_eq_toggle_);
-        btn_eq_toggle_->style()->polish(btn_eq_toggle_);
+        updateEqToggleUi(vis);
     });
     top_layout->addWidget(btn_eq_toggle_);
 
-    btn_lrc_toggle_ = new QPushButton(QStringLiteral("LRC"), top_bar);
-    btn_lrc_toggle_->setFocusPolicy(Qt::NoFocus);
-    btn_lrc_toggle_->setToolTip(QStringLiteral("Show / Hide Lyrics"));
+    btn_lrc_toggle_ = new QPushButton(QStringLiteral("Lyrics"), top_bar);
+    configureBarButton(btn_lrc_toggle_);
+    btn_lrc_toggle_->setIconSize(QSize(15, 15));
+    btn_lrc_toggle_->setToolTip(QStringLiteral("Show / Hide Synced Lyrics"));
     connect(btn_lrc_toggle_, &QPushButton::clicked, this, [this]() {
         bool vis = !lyrics_view_->isVisible();
         lyrics_view_->setVisible(vis);
-        btn_lrc_toggle_->setProperty("active", vis);
-        btn_lrc_toggle_->style()->unpolish(btn_lrc_toggle_);
-        btn_lrc_toggle_->style()->polish(btn_lrc_toggle_);
+        updateLyricsToggleUi(vis);
     });
     top_layout->addWidget(btn_lrc_toggle_);
 
+    btn_about_ = new QPushButton(top_bar);
+    configureBarButton(btn_about_, "icon");
+    btn_about_->setFixedSize(30, 30);
+    btn_about_->setIcon(icons::icon(IconId::Info, theme::textSecondary(), 16));
+    btn_about_->setIconSize(QSize(16, 16));
+    btn_about_->setToolTip(QStringLiteral("About & Keyboard Shortcuts (F1)"));
+    connect(btn_about_, &QPushButton::clicked, this, &MainWindow::showAboutDialog);
+    top_layout->addWidget(btn_about_);
+
+    updateEqToggleUi(false);
+    updateLyricsToggleUi(false);
+
     root->addWidget(top_bar);
 
-    // 2. Playlist Tab Strip & Actions
+    // -------------------------------------------------------------------------
+    // 2. Playlist Tab Strip & Track Toolbar
+    // -------------------------------------------------------------------------
     auto* tab_row = new QWidget(central);
     tab_row->setObjectName(QStringLiteral("tabBarRow"));
     auto* tab_layout = new QHBoxLayout(tab_row);
-    tab_layout->setContentsMargins(8, 5, 10, 0);
-    tab_layout->setSpacing(4);
+    tab_layout->setContentsMargins(10, 6, 12, 0);
+    tab_layout->setSpacing(6);
 
     tab_bar_ = new QTabBar(tab_row);
     tab_bar_->setFocusPolicy(Qt::NoFocus);
@@ -294,74 +367,68 @@ void MainWindow::buildUi() {
         loadActivePlaylistTable();
         store_.save();
     });
-    tab_layout->addWidget(tab_bar_);
+    tab_layout->addWidget(tab_bar_, 0, Qt::AlignBottom);
 
-    auto* btn_add_pl = new QPushButton(QStringLiteral("+"), tab_row);
-    btn_add_pl->setFocusPolicy(Qt::NoFocus);
-    btn_add_pl->setToolTip(QStringLiteral("New playlist"));
-    btn_add_pl->setFixedWidth(24);
-    connect(btn_add_pl, &QPushButton::clicked, this, [this]() {
-        bool ok = false;
-        QString name = QInputDialog::getText(this, QStringLiteral("New Playlist"),
-                                             QStringLiteral("Playlist name:"), QLineEdit::Normal,
-                                             QString(), &ok);
-        std::string clean = name.trimmed().toStdString();
-        if (ok && !clean.empty() && store_.createPlaylist(clean)) {
-            store_.setActivePlaylist(clean);
-            refreshPlaylistTabs();
-            loadActivePlaylistTable();
-            store_.save();
-        }
-    });
-    tab_layout->addWidget(btn_add_pl);
+    auto* pl_btns = new QHBoxLayout();
+    pl_btns->setContentsMargins(2, 0, 0, 4);
+    pl_btns->setSpacing(2);
 
-    auto* btn_del_pl = new QPushButton(QStringLiteral("-"), tab_row);
-    btn_del_pl->setFocusPolicy(Qt::NoFocus);
-    btn_del_pl->setToolTip(QStringLiteral("Delete current playlist"));
-    btn_del_pl->setFixedWidth(24);
-    connect(btn_del_pl, &QPushButton::clicked, this, [this]() {
-        if (store_.playlistNames().size() <= 1) return;
-        std::string cur = store_.activePlaylistName();
-        bool was_playing = (cur == playing_playlist_);
-        if (was_playing) {
-            stopPlayback();
-            current_track_index_ = -1;
-        }
-        store_.removePlaylist(cur);
-        if (was_playing) {
-            playing_playlist_ = store_.activePlaylistName();
-        }
-        refreshPlaylistTabs();
-        loadActivePlaylistTable();
-        store_.save();
-    });
-    tab_layout->addWidget(btn_del_pl);
+    btn_add_pl_ = new QPushButton(tab_row);
+    configureBarButton(btn_add_pl_, "icon");
+    btn_add_pl_->setFixedSize(28, 28);
+    btn_add_pl_->setIcon(icons::icon(IconId::Plus, theme::textSecondary(), 14));
+    btn_add_pl_->setIconSize(QSize(14, 14));
+    btn_add_pl_->setToolTip(QStringLiteral("New Playlist"));
+    connect(btn_add_pl_, &QPushButton::clicked, this, &MainWindow::openNewPlaylistDialog);
+    pl_btns->addWidget(btn_add_pl_);
 
+    btn_del_pl_ = new QPushButton(tab_row);
+    configureBarButton(btn_del_pl_, "icon");
+    btn_del_pl_->setFixedSize(28, 28);
+    btn_del_pl_->setIcon(icons::icon(IconId::Trash, theme::textSecondary(), 14));
+    btn_del_pl_->setIconSize(QSize(14, 14));
+    btn_del_pl_->setToolTip(QStringLiteral("Delete Current Playlist"));
+    connect(btn_del_pl_, &QPushButton::clicked, this, &MainWindow::confirmDeletePlaylist);
+    pl_btns->addWidget(btn_del_pl_);
+
+    tab_layout->addLayout(pl_btns);
     tab_layout->addStretch(1);
 
-    // Move Track Up / Down buttons (complements drag-and-drop reordering)
-    btn_move_up_ = new QPushButton(QStringLiteral("▲"), tab_row);
-    btn_move_up_->setFocusPolicy(Qt::NoFocus);
+    auto* actions_layout = new QHBoxLayout();
+    actions_layout->setContentsMargins(0, 0, 0, 4);
+    actions_layout->setSpacing(4);
+
+    btn_move_up_ = new QPushButton(tab_row);
+    configureBarButton(btn_move_up_, "icon");
+    btn_move_up_->setFixedSize(28, 28);
+    btn_move_up_->setIcon(icons::icon(IconId::ArrowUp, theme::textSecondary(), 14));
+    btn_move_up_->setIconSize(QSize(14, 14));
     btn_move_up_->setToolTip(QStringLiteral("Move selected track up (Alt+Up)"));
-    btn_move_up_->setFixedWidth(26);
     connect(btn_move_up_, &QPushButton::clicked, this, [this]() {
         int row = table_->currentRow();
         if (row > 0) moveTrackInActivePlaylist(row, row - 1);
     });
-    tab_layout->addWidget(btn_move_up_);
+    actions_layout->addWidget(btn_move_up_);
 
-    btn_move_down_ = new QPushButton(QStringLiteral("▼"), tab_row);
-    btn_move_down_->setFocusPolicy(Qt::NoFocus);
+    btn_move_down_ = new QPushButton(tab_row);
+    configureBarButton(btn_move_down_, "icon");
+    btn_move_down_->setFixedSize(28, 28);
+    btn_move_down_->setIcon(icons::icon(IconId::ArrowDown, theme::textSecondary(), 14));
+    btn_move_down_->setIconSize(QSize(14, 14));
     btn_move_down_->setToolTip(QStringLiteral("Move selected track down (Alt+Down)"));
-    btn_move_down_->setFixedWidth(26);
     connect(btn_move_down_, &QPushButton::clicked, this, [this]() {
         int row = table_->currentRow();
         if (row >= 0 && row + 1 < table_->rowCount()) moveTrackInActivePlaylist(row, row + 1);
     });
-    tab_layout->addWidget(btn_move_down_);
+    actions_layout->addWidget(btn_move_down_);
 
-    auto* btn_add_files = new QPushButton(QStringLiteral("+ Files"), tab_row);
-    btn_add_files->setFocusPolicy(Qt::NoFocus);
+    actions_layout->addWidget(makeVDivider(tab_row));
+
+    auto* btn_add_files = new QPushButton(QStringLiteral("Files"), tab_row);
+    configureBarButton(btn_add_files, "ghost");
+    btn_add_files->setIcon(icons::icon(IconId::FilePlus, theme::textSecondary(), 14));
+    btn_add_files->setIconSize(QSize(14, 14));
+    btn_add_files->setToolTip(QStringLiteral("Add Audio Files"));
     connect(btn_add_files, &QPushButton::clicked, this, [this]() {
         QStringList files = QFileDialog::getOpenFileNames(
             this, QStringLiteral("Add Audio Files"), QString(),
@@ -372,39 +439,51 @@ void MainWindow::buildUi() {
             addPathsAndOptionallyPlay(paths, false);
         }
     });
-    tab_layout->addWidget(btn_add_files);
+    actions_layout->addWidget(btn_add_files);
 
-    auto* btn_add_folder = new QPushButton(QStringLiteral("+ Folder"), tab_row);
-    btn_add_folder->setFocusPolicy(Qt::NoFocus);
+    auto* btn_add_folder = new QPushButton(QStringLiteral("Folder"), tab_row);
+    configureBarButton(btn_add_folder, "ghost");
+    btn_add_folder->setIcon(icons::icon(IconId::FolderPlus, theme::textSecondary(), 14));
+    btn_add_folder->setIconSize(QSize(14, 14));
+    btn_add_folder->setToolTip(QStringLiteral("Add Audio Folder"));
     connect(btn_add_folder, &QPushButton::clicked, this, [this]() {
         QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Add Audio Folder"));
         if (!dir.isEmpty()) {
             addPathsAndOptionallyPlay({dir.toStdString()}, false);
         }
     });
-    tab_layout->addWidget(btn_add_folder);
+    actions_layout->addWidget(btn_add_folder);
 
-    btn_play_mode_ = new QPushButton(QStringLiteral("Rpt: All"), tab_row);
-    btn_play_mode_->setFocusPolicy(Qt::NoFocus);
+    actions_layout->addWidget(makeVDivider(tab_row));
+
+    btn_play_mode_ = new QPushButton(QStringLiteral("All"), tab_row);
+    configureBarButton(btn_play_mode_);
+    btn_play_mode_->setIconSize(QSize(14, 14));
     connect(btn_play_mode_, &QPushButton::clicked, this, [this]() {
         play_mode_ = (play_mode_ + 1) % 3;
         updatePlayModeUi();
     });
-    tab_layout->addWidget(btn_play_mode_);
+    actions_layout->addWidget(btn_play_mode_);
 
-    btn_shuffle_ = new QPushButton(QStringLiteral("Shuf"), tab_row);
-    btn_shuffle_->setFocusPolicy(Qt::NoFocus);
+    btn_shuffle_ = new QPushButton(QStringLiteral("Shuffle"), tab_row);
+    configureBarButton(btn_shuffle_);
+    btn_shuffle_->setIconSize(QSize(14, 14));
+    btn_shuffle_->setToolTip(QStringLiteral("Toggle Shuffle Playback"));
     connect(btn_shuffle_, &QPushButton::clicked, this, [this]() {
         shuffle_mode_ = !shuffle_mode_;
         updateShuffleUi();
     });
-    tab_layout->addWidget(btn_shuffle_);
+    actions_layout->addWidget(btn_shuffle_);
+
+    tab_layout->addLayout(actions_layout);
 
     updatePlayModeUi();
     updateShuffleUi();
     root->addWidget(tab_row);
 
-    // 3. Center Splitter: 4-Column Reorderable Playlist Table + Collapsible LyricsView
+    // -------------------------------------------------------------------------
+    // 3. Center Splitter: Reorderable Playlist Table + Collapsible LyricsView
+    // -------------------------------------------------------------------------
     splitter_ = new QSplitter(Qt::Horizontal, central);
 
     table_ = new PlaylistTableWidget(splitter_);
@@ -415,7 +494,8 @@ void MainWindow::buildUi() {
         QStringLiteral("Time")
     });
     table_->verticalHeader()->setVisible(false);
-    table_->verticalHeader()->setDefaultSectionSize(26);
+    table_->verticalHeader()->setDefaultSectionSize(34);
+    table_->setIconSize(QSize(14, 14));
     table_->setAlternatingRowColors(true);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -426,10 +506,16 @@ void MainWindow::buildUi() {
     table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
     table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-    table_->setColumnWidth(0, 40);
-    table_->setColumnWidth(2, 210);
-    table_->setColumnWidth(3, 66);
+    table_->setColumnWidth(0, 44);
+    table_->setColumnWidth(2, 220);
+    table_->setColumnWidth(3, 72);
 
+    connect(table_, &QTableWidget::currentCellChanged, this, [this](int, int, int, int) {
+        updateTrackActionStates();
+    });
+    connect(table_, &QTableWidget::itemSelectionChanged, this, [this]() {
+        updateTrackActionStates();
+    });
     connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         table_->cancelHover();
         if (hover_card_) hover_card_->hideCard();
@@ -485,29 +571,39 @@ void MainWindow::buildUi() {
         int clicked_row = table_->indexAt(pos).row();
         if (clicked_row >= 0) {
             table_->selectRow(clicked_row);
-            QAction* act_paste_before = menu.addAction(QStringLiteral("Paste Files Before Here"));
+            QAction* act_paste_before = menu.addAction(
+                icons::icon(IconId::Clipboard, theme::textSecondary(), 14),
+                QStringLiteral("Paste Files Before Here"));
             connect(act_paste_before, &QAction::triggered, this, [this, clicked_row]() {
                 pasteFromClipboard(clicked_row);
             });
         }
-        QAction* act_paste_end = menu.addAction(QStringLiteral("Paste Files to Playlist (Ctrl+V)"));
+        QAction* act_paste_end = menu.addAction(
+            icons::icon(IconId::Clipboard, theme::textSecondary(), 14),
+            QStringLiteral("Paste Files to Playlist (Ctrl+V)"));
         connect(act_paste_end, &QAction::triggered, this, [this]() {
             pasteFromClipboard(-1);
         });
         if (clicked_row >= 0) {
             menu.addSeparator();
-            QAction* act_up = menu.addAction(QStringLiteral("Move Up (Alt+Up)"));
+            QAction* act_up = menu.addAction(
+                icons::icon(IconId::ArrowUp, theme::textSecondary(), 14),
+                QStringLiteral("Move Up (Alt+Up)"));
             act_up->setEnabled(clicked_row > 0);
             connect(act_up, &QAction::triggered, this, [this, clicked_row]() {
                 moveTrackInActivePlaylist(clicked_row, clicked_row - 1);
             });
-            QAction* act_down = menu.addAction(QStringLiteral("Move Down (Alt+Down)"));
+            QAction* act_down = menu.addAction(
+                icons::icon(IconId::ArrowDown, theme::textSecondary(), 14),
+                QStringLiteral("Move Down (Alt+Down)"));
             act_down->setEnabled(clicked_row + 1 < table_->rowCount());
             connect(act_down, &QAction::triggered, this, [this, clicked_row]() {
                 moveTrackInActivePlaylist(clicked_row, clicked_row + 1);
             });
             menu.addSeparator();
-            QAction* act_del = menu.addAction(QStringLiteral("Remove Track (Del)"));
+            QAction* act_del = menu.addAction(
+                icons::icon(IconId::Trash, theme::danger(), 14),
+                QStringLiteral("Remove Track (Del)"));
             connect(act_del, &QAction::triggered, this, [this]() {
                 removeSelectedTrack();
             });
@@ -532,11 +628,13 @@ void MainWindow::buildUi() {
         lyrics_view_->setActiveTime(target);
     });
     splitter_->addWidget(lyrics_view_);
-    splitter_->setSizes({680, 300});
+    splitter_->setSizes({700, 320});
 
     root->addWidget(splitter_, 1);
 
+    // -------------------------------------------------------------------------
     // 4. Collapsible 10-Band EQ Drawer (hidden by default)
+    // -------------------------------------------------------------------------
     eq_panel_ = new EqPanel(central);
     eq_panel_->setVisible(false);
     connect(eq_panel_, &EqPanel::enabledChanged, this, [this](bool en) {
@@ -561,15 +659,26 @@ void MainWindow::buildUi() {
     });
     root->addWidget(eq_panel_);
 
-    // 5. Elevated Bottom Status Bar (clean: Title — Artist | N tracks | spec | OUT)
+    // -------------------------------------------------------------------------
+    // 5. Elevated Bottom Status Bar
+    // -------------------------------------------------------------------------
     auto* status_row = new QWidget(central);
     status_row->setObjectName(QStringLiteral("statusBarRow"));
     auto* status_layout = new QHBoxLayout(status_row);
-    status_layout->setContentsMargins(10, 6, 10, 6);
-    status_layout->setSpacing(12);
+    status_layout->setContentsMargins(14, 7, 14, 7);
+    status_layout->setSpacing(10);
+
+    lbl_now_playing_icon_ = new QLabel(status_row);
+    lbl_now_playing_icon_->setFixedSize(16, 16);
+    lbl_now_playing_icon_->setAlignment(Qt::AlignCenter);
+    lbl_now_playing_icon_->setPixmap(
+        icons::pixmap(IconId::MusicNote, 14, theme::textMuted(), std::max<qreal>(2.0, devicePixelRatioF())));
+    status_layout->addWidget(lbl_now_playing_icon_);
 
     lbl_now_playing_ = new QLabel(QStringLiteral("Ready"), status_row);
     lbl_now_playing_->setObjectName(QStringLiteral("trackLabel"));
+    lbl_now_playing_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    lbl_now_playing_->installEventFilter(this);
     status_layout->addWidget(lbl_now_playing_, 1);
 
     lbl_track_count_ = new QLabel(QStringLiteral("0 tracks"), status_row);
@@ -577,12 +686,14 @@ void MainWindow::buildUi() {
     status_layout->addWidget(lbl_track_count_);
 
     lbl_audio_spec_ = new QLabel(QString(), status_row);
-    lbl_audio_spec_->setObjectName(QStringLiteral("metaLabel"));
+    lbl_audio_spec_->setObjectName(QStringLiteral("specBadge"));
+    lbl_audio_spec_->setVisible(false);
     status_layout->addWidget(lbl_audio_spec_);
 
-    btn_dac_ = new QPushButton(QStringLiteral("OUT: Auto ▾"), status_row);
+    btn_dac_ = new QPushButton(QStringLiteral("Auto"), status_row);
     btn_dac_->setObjectName(QStringLiteral("dacBtn"));
-    btn_dac_->setFocusPolicy(Qt::NoFocus);
+    configureBarButton(btn_dac_);
+    btn_dac_->setIconSize(QSize(14, 14));
     connect(btn_dac_, &QPushButton::clicked, this, &MainWindow::openDacMenu);
     status_layout->addWidget(btn_dac_);
 
@@ -591,7 +702,6 @@ void MainWindow::buildUi() {
 }
 
 void MainWindow::setupShortcuts() {
-    // Window-wide shortcuts so Space / Left / Right / Alt+Up / Alt+Down work even when table has focus
     auto bind = [this](const QKeySequence& seq, auto fn) {
         auto* sc = new QShortcut(seq, this);
         sc->setContext(Qt::WindowShortcut);
@@ -611,6 +721,7 @@ void MainWindow::setupShortcuts() {
     });
     bind(QKeySequence(Qt::Key_Delete), [this]() { removeSelectedTrack(); });
     bind(QKeySequence::Paste, [this]() { pasteFromClipboard(-1); });
+    bind(QKeySequence(Qt::Key_F1), [this]() { showAboutDialog(); });
 }
 
 double MainWindow::effectiveDuration() const {
@@ -630,6 +741,14 @@ void MainWindow::refreshPlaylistTabs() {
     }
     tab_bar_->setCurrentIndex(active_idx);
     syncing_tabs_ = false;
+
+    if (btn_del_pl_) {
+        const bool can_delete = names.size() > 1;
+        btn_del_pl_->setEnabled(can_delete);
+        btn_del_pl_->setToolTip(
+            can_delete ? QStringLiteral("Delete Current Playlist")
+                       : QStringLiteral("Cannot delete the only playlist"));
+    }
 }
 
 void MainWindow::loadActivePlaylistTable() {
@@ -639,17 +758,27 @@ void MainWindow::loadActivePlaylistTable() {
     table_->setRowCount(static_cast<int>(list.size()));
     bool is_playing_pl = (store_.activePlaylistName() == playing_playlist_);
 
+    const QColor c_primary = theme::textPrimary();
+    const QColor c_secondary = theme::textSecondary();
+    const QColor c_muted = theme::textMuted();
+    const QColor c_accent = theme::accent();
+    const QColor c_accent_hover = theme::accentHover();
+
+    const qreal icon_dpr = std::max<qreal>(2.0, devicePixelRatioF());
     for (int i = 0; i < static_cast<int>(list.size()); ++i) {
         const auto& t = list[i];
         bool is_active = is_playing_pl && (i == current_track_index_);
 
+        table_->removeCellWidget(i, 0);
         auto* num_item = new QTableWidgetItem(
-            is_active ? QStringLiteral("▶") : QString::asprintf("%02d", i + 1));
+            is_active ? QString() : QString::asprintf("%02d", i + 1));
         num_item->setTextAlignment(Qt::AlignCenter);
-        num_item->setForeground(is_active ? QColor("#ffffff") : QColor("#7c869b"));
+        if (!is_active) {
+            num_item->setForeground(c_muted);
+        }
 
         auto* title_item = new QTableWidgetItem(QString::fromStdString(t.title));
-        title_item->setForeground(QColor("#ffffff"));
+        title_item->setForeground(is_active ? c_accent : c_primary);
         if (is_active) {
             QFont f = title_item->font();
             f.setBold(true);
@@ -657,23 +786,32 @@ void MainWindow::loadActivePlaylistTable() {
         }
 
         auto* artist_item = new QTableWidgetItem(QString::fromStdString(t.artist));
-        artist_item->setForeground(QColor("#aeb8ca"));
+        artist_item->setForeground(is_active ? c_primary : c_secondary);
 
         auto* time_item = new QTableWidgetItem(
             t.duration > 0.0 ? QString::fromStdString(formatSeconds(t.duration)) : QStringLiteral("--:--"));
         time_item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        time_item->setForeground(QColor("#8a94a8"));
+        time_item->setForeground(is_active ? c_accent_hover : c_muted);
 
         table_->setItem(i, 0, num_item);
         table_->setItem(i, 1, title_item);
         table_->setItem(i, 2, artist_item);
         table_->setItem(i, 3, time_item);
+
+        if (is_active) {
+            auto* indicator = new QLabel(table_);
+            indicator->setAlignment(Qt::AlignCenter);
+            indicator->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            indicator->setPixmap(icons::pixmap(IconId::NowPlaying, 14, c_accent, icon_dpr));
+            table_->setCellWidget(i, 0, indicator);
+        }
     }
 
     if (is_playing_pl && current_track_index_ >= 0 && current_track_index_ < table_->rowCount()) {
         table_->selectRow(current_track_index_);
     }
     updateTrackCountLabel();
+    updateTrackActionStates();
 }
 
 void MainWindow::updateTrackCountLabel() {
@@ -682,23 +820,135 @@ void MainWindow::updateTrackCountLabel() {
         QStringLiteral("%1 %2").arg(n).arg(n == 1 ? QStringLiteral("track") : QStringLiteral("tracks")));
 }
 
-void MainWindow::updatePlayModeUi() {
-    if (play_mode_ == 0) {
-        btn_play_mode_->setText(QStringLiteral("Rpt: Off"));
-    } else if (play_mode_ == 1) {
-        btn_play_mode_->setText(QStringLiteral("Rpt: All"));
-    } else {
-        btn_play_mode_->setText(QStringLiteral("Rpt: 1"));
+void MainWindow::updateTrackActionStates() {
+    if (!table_ || !btn_move_up_ || !btn_move_down_) return;
+    const int row = table_->currentRow();
+    const int count = table_->rowCount();
+    const bool has_selection = (row >= 0 && row < count);
+    btn_move_up_->setEnabled(has_selection && row > 0);
+    btn_move_down_->setEnabled(has_selection && row + 1 < count);
+}
+
+void MainWindow::updatePlayPauseUi(PlaybackState st) {
+    if (!btn_play_pause_) return;
+    const bool playing = (st == PlaybackState::Playing);
+    btn_play_pause_->setProperty("playing", playing);
+    repolish(btn_play_pause_);
+    btn_play_pause_->setIcon(icons::icon(
+        playing ? IconId::Pause : IconId::Play,
+        playing ? theme::onAccent() : theme::textPrimary(),
+        16));
+
+    if (lbl_now_playing_icon_ && !now_playing_is_error_) {
+        lbl_now_playing_icon_->setPixmap(icons::pixmap(
+            IconId::MusicNote,
+            14,
+            playing ? theme::accent() : theme::textMuted(),
+            std::max<qreal>(2.0, devicePixelRatioF())));
     }
-    btn_play_mode_->setProperty("active", play_mode_ != 0);
-    btn_play_mode_->style()->unpolish(btn_play_mode_);
-    btn_play_mode_->style()->polish(btn_play_mode_);
+}
+
+void MainWindow::updateVolumeUi(int vol_pct) {
+    if (lbl_vol_pct_) {
+        lbl_vol_pct_->setText(QStringLiteral("%1%").arg(vol_pct));
+    }
+    if (!btn_mute_) return;
+    if (vol_pct <= 0) {
+        btn_mute_->setIcon(icons::icon(IconId::VolumeMute, theme::textMuted(), 16));
+        btn_mute_->setToolTip(QStringLiteral("Unmute (0%)"));
+    } else if (vol_pct <= 50) {
+        btn_mute_->setIcon(icons::icon(IconId::VolumeLow, theme::textSecondary(), 16));
+        btn_mute_->setToolTip(QStringLiteral("Mute (%1%)").arg(vol_pct));
+    } else {
+        btn_mute_->setIcon(icons::icon(IconId::VolumeHigh, theme::textPrimary(), 16));
+        btn_mute_->setToolTip(QStringLiteral("Mute (%1%)").arg(vol_pct));
+    }
+}
+
+void MainWindow::updateEqToggleUi(bool visible) {
+    if (!btn_eq_toggle_) return;
+    btn_eq_toggle_->setProperty("active", visible);
+    repolish(btn_eq_toggle_);
+    btn_eq_toggle_->setIcon(icons::icon(
+        IconId::Equalizer,
+        visible ? theme::accent() : theme::textSecondary(),
+        15));
+}
+
+void MainWindow::updateLyricsToggleUi(bool visible) {
+    if (!btn_lrc_toggle_) return;
+    btn_lrc_toggle_->setProperty("active", visible);
+    repolish(btn_lrc_toggle_);
+    btn_lrc_toggle_->setIcon(icons::icon(
+        IconId::Lyrics,
+        visible ? theme::accent() : theme::textSecondary(),
+        15));
+}
+
+void MainWindow::updatePlayModeUi() {
+    const bool active = (play_mode_ != 0);
+    if (play_mode_ == 0) {
+        btn_play_mode_->setText(QStringLiteral("Off"));
+        btn_play_mode_->setToolTip(QStringLiteral("Repeat: Off (click to cycle)"));
+    } else if (play_mode_ == 1) {
+        btn_play_mode_->setText(QStringLiteral("All"));
+        btn_play_mode_->setToolTip(QStringLiteral("Repeat: Playlist (click to cycle)"));
+    } else {
+        btn_play_mode_->setText(QStringLiteral("1"));
+        btn_play_mode_->setToolTip(QStringLiteral("Repeat: Single Track (click to cycle)"));
+    }
+    btn_play_mode_->setProperty("active", active);
+    repolish(btn_play_mode_);
+    btn_play_mode_->setIcon(icons::icon(
+        play_mode_ == 2 ? IconId::RepeatOne : IconId::Repeat,
+        active ? theme::accent() : theme::textSecondary(),
+        14));
 }
 
 void MainWindow::updateShuffleUi() {
     btn_shuffle_->setProperty("active", shuffle_mode_);
-    btn_shuffle_->style()->unpolish(btn_shuffle_);
-    btn_shuffle_->style()->polish(btn_shuffle_);
+    repolish(btn_shuffle_);
+    btn_shuffle_->setIcon(icons::icon(
+        IconId::Shuffle,
+        shuffle_mode_ ? theme::accent() : theme::textSecondary(),
+        14));
+}
+
+void MainWindow::updateDacButtonUi(bool is_dac) {
+    if (!btn_dac_) return;
+    const QString label = QString::fromStdString(output_label_);
+    btn_dac_->setText(label);
+    btn_dac_->setIcon(icons::icon(
+        is_dac ? IconId::Headphones : IconId::Speaker,
+        is_dac ? theme::accent() : theme::textSecondary(),
+        14));
+    btn_dac_->setToolTip(QStringLiteral("Audio Output: %1\nClick to switch output device").arg(label));
+}
+
+void MainWindow::setNowPlayingText(const QString& text, bool is_error) {
+    now_playing_full_text_ = text;
+    now_playing_is_error_ = is_error;
+    if (lbl_now_playing_) {
+        lbl_now_playing_->setProperty("error", is_error);
+        repolish(lbl_now_playing_);
+    }
+    if (lbl_now_playing_icon_) {
+        QColor icon_color = is_error
+            ? theme::danger()
+            : (engine_.isPlaying() ? theme::accent() : theme::textMuted());
+        lbl_now_playing_icon_->setPixmap(
+            icons::pixmap(IconId::MusicNote, 14, icon_color, std::max<qreal>(2.0, devicePixelRatioF())));
+    }
+    refreshNowPlayingElide();
+}
+
+void MainWindow::refreshNowPlayingElide() {
+    if (!lbl_now_playing_) return;
+    const int avail = std::max(80, lbl_now_playing_->width());
+    QFontMetrics fm(lbl_now_playing_->font());
+    const QString elided = fm.elidedText(now_playing_full_text_, Qt::ElideRight, avail);
+    lbl_now_playing_->setText(elided);
+    lbl_now_playing_->setToolTip(elided == now_playing_full_text_ ? QString() : now_playing_full_text_);
 }
 
 void MainWindow::saveAllSettings() {
@@ -712,6 +962,280 @@ void MainWindow::saveAllSettings() {
     s.output_device = engine_.outputDevice();
     s.output_label = output_label_;
     store_.saveSettings(s);
+}
+
+void MainWindow::openNewPlaylistDialog() {
+    if (table_) table_->cancelHover();
+    if (hover_card_) hover_card_->hideCard();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("New Playlist"));
+    dlg.setModal(true);
+    dlg.setFixedWidth(370);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(12);
+
+    auto* header_row = new QHBoxLayout();
+    header_row->setSpacing(10);
+    auto* icon_lbl = new QLabel(&dlg);
+    icon_lbl->setFixedSize(24, 24);
+    icon_lbl->setAlignment(Qt::AlignCenter);
+    icon_lbl->setPixmap(icons::pixmap(IconId::Plus, 20, theme::accent(), std::max<qreal>(2.0, devicePixelRatioF())));
+    header_row->addWidget(icon_lbl, 0, Qt::AlignTop);
+
+    auto* title_col = new QVBoxLayout();
+    title_col->setSpacing(2);
+    auto* title_lbl = new QLabel(QStringLiteral("New Playlist"), &dlg);
+    title_lbl->setObjectName(QStringLiteral("dialogTitle"));
+    auto* sub_lbl = new QLabel(QStringLiteral("Create a new playlist tab to organize your tracks."), &dlg);
+    sub_lbl->setObjectName(QStringLiteral("dialogSubtitle"));
+    sub_lbl->setWordWrap(true);
+    title_col->addWidget(title_lbl);
+    title_col->addWidget(sub_lbl);
+    header_row->addLayout(title_col, 1);
+    layout->addLayout(header_row);
+
+    auto* input = new QLineEdit(&dlg);
+    input->setPlaceholderText(QStringLiteral("e.g. Late Night Jazz"));
+    input->setClearButtonEnabled(true);
+    layout->addWidget(input);
+
+    auto* err_lbl = new QLabel(&dlg);
+    err_lbl->setObjectName(QStringLiteral("errorLabel"));
+    err_lbl->setVisible(false);
+    layout->addWidget(err_lbl);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->setSpacing(8);
+    btn_row->addStretch(1);
+
+    auto* btn_cancel = new QPushButton(QStringLiteral("Cancel"), &dlg);
+    btn_cancel->setProperty("variant", QStringLiteral("ghost"));
+    btn_cancel->setCursor(Qt::PointingHandCursor);
+    connect(btn_cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    btn_row->addWidget(btn_cancel);
+
+    auto* btn_create = new QPushButton(QStringLiteral("Create"), &dlg);
+    btn_create->setProperty("variant", QStringLiteral("primary"));
+    btn_create->setCursor(Qt::PointingHandCursor);
+    btn_create->setDefault(true);
+    btn_create->setEnabled(false);
+    btn_row->addWidget(btn_create);
+    layout->addLayout(btn_row);
+
+    const auto existing = store_.playlistNames();
+    auto validate = [&]() -> bool {
+        const std::string clean = input->text().trimmed().toStdString();
+        if (clean.empty()) {
+            err_lbl->setVisible(false);
+            btn_create->setEnabled(false);
+            return false;
+        }
+        if (std::find(existing.begin(), existing.end(), clean) != existing.end()) {
+            err_lbl->setText(QStringLiteral("A playlist with this name already exists."));
+            err_lbl->setVisible(true);
+            btn_create->setEnabled(false);
+            return false;
+        }
+        err_lbl->setVisible(false);
+        btn_create->setEnabled(true);
+        return true;
+    };
+
+    connect(input, &QLineEdit::textChanged, &dlg, [&](const QString&) { validate(); });
+    connect(btn_create, &QPushButton::clicked, &dlg, [&]() {
+        if (validate()) dlg.accept();
+    });
+
+    input->setFocus();
+    if (dlg.exec() == QDialog::Accepted) {
+        std::string clean = input->text().trimmed().toStdString();
+        if (!clean.empty() && store_.createPlaylist(clean)) {
+            store_.setActivePlaylist(clean);
+            refreshPlaylistTabs();
+            loadActivePlaylistTable();
+            store_.save();
+        }
+    }
+}
+
+void MainWindow::confirmDeletePlaylist() {
+    if (store_.playlistNames().size() <= 1) return;
+    if (table_) table_->cancelHover();
+    if (hover_card_) hover_card_->hideCard();
+
+    const std::string cur = store_.activePlaylistName();
+    const size_t track_count = store_.tracks(cur).size();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Delete Playlist"));
+    dlg.setModal(true);
+    dlg.setFixedWidth(390);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(14);
+
+    auto* header_row = new QHBoxLayout();
+    header_row->setSpacing(10);
+    auto* icon_lbl = new QLabel(&dlg);
+    icon_lbl->setFixedSize(24, 24);
+    icon_lbl->setAlignment(Qt::AlignCenter);
+    icon_lbl->setPixmap(icons::pixmap(IconId::Trash, 20, theme::danger(), std::max<qreal>(2.0, devicePixelRatioF())));
+    header_row->addWidget(icon_lbl, 0, Qt::AlignTop);
+
+    auto* text_col = new QVBoxLayout();
+    text_col->setSpacing(4);
+    auto* title_lbl = new QLabel(QStringLiteral("Delete Playlist?"), &dlg);
+    title_lbl->setObjectName(QStringLiteral("dialogTitle"));
+    auto* body_lbl = new QLabel(
+        QStringLiteral("Remove \"%1\" (%2 %3)? Your audio files on disk will not be deleted.")
+            .arg(QString::fromStdString(cur))
+            .arg(track_count)
+            .arg(track_count == 1 ? QStringLiteral("track") : QStringLiteral("tracks")),
+        &dlg);
+    body_lbl->setObjectName(QStringLiteral("dialogSubtitle"));
+    body_lbl->setWordWrap(true);
+    text_col->addWidget(title_lbl);
+    text_col->addWidget(body_lbl);
+    header_row->addLayout(text_col, 1);
+    layout->addLayout(header_row);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->setSpacing(8);
+    btn_row->addStretch(1);
+
+    // Safe default: Cancel receives initial focus and default-button status
+    auto* btn_cancel = new QPushButton(QStringLiteral("Cancel"), &dlg);
+    btn_cancel->setProperty("variant", QStringLiteral("ghost"));
+    btn_cancel->setCursor(Qt::PointingHandCursor);
+    btn_cancel->setDefault(true);
+    btn_cancel->setAutoDefault(true);
+    connect(btn_cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    btn_row->addWidget(btn_cancel);
+
+    auto* btn_delete = new QPushButton(QStringLiteral("Delete"), &dlg);
+    btn_delete->setProperty("variant", QStringLiteral("danger"));
+    btn_delete->setCursor(Qt::PointingHandCursor);
+    btn_delete->setAutoDefault(false);
+    connect(btn_delete, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btn_row->addWidget(btn_delete);
+
+    layout->addLayout(btn_row);
+    btn_cancel->setFocus();
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    bool was_playing = (cur == playing_playlist_);
+    if (was_playing) {
+        stopPlayback();
+        current_track_index_ = -1;
+    }
+    store_.removePlaylist(cur);
+    if (was_playing) {
+        playing_playlist_ = store_.activePlaylistName();
+    }
+    refreshPlaylistTabs();
+    loadActivePlaylistTable();
+    store_.save();
+}
+
+void MainWindow::showAboutDialog() {
+    if (table_) table_->cancelHover();
+    if (hover_card_) hover_card_->hideCard();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("About MonoFLAC"));
+    dlg.setModal(true);
+    dlg.setFixedWidth(440);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->setContentsMargins(20, 20, 20, 18);
+    layout->setSpacing(14);
+
+    // Identity header
+    auto* id_row = new QHBoxLayout();
+    id_row->setSpacing(14);
+
+    auto* logo_lbl = new QLabel(&dlg);
+    logo_lbl->setFixedSize(48, 48);
+    logo_lbl->setAlignment(Qt::AlignCenter);
+    const qreal icon_dpr = std::max<qreal>(2.0, devicePixelRatioF());
+    QPixmap logo_pm = QApplication::windowIcon().pixmap(QSize(48, 48), icon_dpr);
+    if (!logo_pm.isNull()) {
+        logo_lbl->setPixmap(logo_pm);
+    } else {
+        logo_lbl->setPixmap(icons::pixmap(IconId::MusicNote, 40, theme::accent(), icon_dpr));
+    }
+    id_row->addWidget(logo_lbl, 0, Qt::AlignTop);
+
+    auto* meta_col = new QVBoxLayout();
+    meta_col->setSpacing(3);
+    auto* app_title = new QLabel(QStringLiteral("MonoFLAC"), &dlg);
+    app_title->setObjectName(QStringLiteral("dialogTitle"));
+    auto* app_sub = new QLabel(QStringLiteral("Minimalist Lossless Audio Player"), &dlg);
+    app_sub->setObjectName(QStringLiteral("dialogSubtitle"));
+    auto* app_tech = new QLabel(QStringLiteral("Qt6 C++  |  64-bit 10-Band EQ  |  Synced LRC"), &dlg);
+    app_tech->setObjectName(QStringLiteral("metaLabel"));
+    meta_col->addWidget(app_title);
+    meta_col->addWidget(app_sub);
+    meta_col->addWidget(app_tech);
+    id_row->addLayout(meta_col, 1);
+    layout->addLayout(id_row);
+
+    layout->addWidget(makeHDivider(&dlg));
+
+    auto* sc_hdr = new QLabel(QStringLiteral("KEYBOARD SHORTCUTS"), &dlg);
+    sc_hdr->setObjectName(QStringLiteral("sectionHeader"));
+    layout->addWidget(sc_hdr);
+
+    auto* card = new QFrame(&dlg);
+    card->setObjectName(QStringLiteral("dialogCard"));
+    auto* grid = new QGridLayout(card);
+    grid->setContentsMargins(14, 12, 14, 12);
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(8);
+
+    const std::pair<const char*, const char*> shortcuts[] = {
+        {"Space", "Play / Pause"},
+        {"Left / Right", "Seek backward / forward 5s"},
+        {"Alt + Up / Down", "Reorder selected track"},
+        {"Enter", "Play selected track"},
+        {"Ctrl + V", "Paste audio files into playlist"},
+        {"Delete", "Remove selected track"},
+        {"F1", "Open About & Shortcuts"},
+    };
+
+    int row_idx = 0;
+    for (const auto& [key, desc] : shortcuts) {
+        auto* key_lbl = new QLabel(QString::fromLatin1(key), card);
+        key_lbl->setObjectName(QStringLiteral("keycapBadge"));
+        key_lbl->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+
+        auto* desc_lbl = new QLabel(QString::fromLatin1(desc), card);
+        desc_lbl->setObjectName(QStringLiteral("dialogSubtitle"));
+
+        grid->addWidget(key_lbl, row_idx, 0, Qt::AlignLeft);
+        grid->addWidget(desc_lbl, row_idx, 1, Qt::AlignLeft);
+        ++row_idx;
+    }
+    grid->setColumnStretch(1, 1);
+    layout->addWidget(card);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->addStretch(1);
+    auto* btn_close = new QPushButton(QStringLiteral("Close"), &dlg);
+    btn_close->setProperty("variant", QStringLiteral("primary"));
+    btn_close->setCursor(Qt::PointingHandCursor);
+    btn_close->setDefault(true);
+    connect(btn_close, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btn_row->addWidget(btn_close);
+    layout->addLayout(btn_row);
+
+    btn_close->setFocus();
+    dlg.exec();
 }
 
 void MainWindow::addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play) {
@@ -816,8 +1340,9 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
     TrackInfo& track = list[index];
     std::error_code ec;
     if (!std::filesystem::is_regular_file(track.path, ec)) {
-        lbl_now_playing_->setText(
-            QStringLiteral("Missing file: ") + QString::fromStdString(std::filesystem::path(track.path).filename().string()));
+        setNowPlayingText(
+            QStringLiteral("Missing file: ") + QString::fromStdString(std::filesystem::path(track.path).filename().string()),
+            true);
         return false;
     }
 
@@ -826,13 +1351,14 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
     known_track_duration_ = track.duration;
 
     if (!engine_.load(track.path, true, 0.0)) {
-        lbl_now_playing_->setText(QStringLiteral("Error loading track"));
+        setNowPlayingText(QStringLiteral("Error loading track"), true);
         return false;
     }
 
-    lbl_now_playing_->setText(
-        QString::fromStdString(track.title + " — " + track.artist));
-    lbl_audio_spec_->setText(QString::fromStdString(track.formatSpec()));
+    QString spec = QString::fromStdString(track.formatSpec());
+    lbl_audio_spec_->setText(spec);
+    lbl_audio_spec_->setVisible(!spec.isEmpty());
+    setNowPlayingText(QString::fromStdString(track.title + " — " + track.artist), false);
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     lbl_total_->setText(QString::fromStdString(formatSeconds(track.duration)));
     seek_slider_->setValue(0);
@@ -891,6 +1417,7 @@ void MainWindow::stopPlayback() {
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     seek_slider_->setValue(0);
     lyrics_view_->setActiveTime(0.0);
+    updatePlayPauseUi(PlaybackState::Stopped);
 }
 
 void MainWindow::playNext(bool from_eos) {
@@ -1000,20 +1527,24 @@ void MainWindow::openDacMenu() {
     }
 
     for (const auto& d : devices) {
-        QString label = QString::fromStdString(d.name);
-        if (d.device == current_dev) {
-            label = QStringLiteral("✓  ") + label;
-        }
-        QAction* act = menu.addAction(label);
+        const bool is_current = (d.device == current_dev);
+        QIcon act_icon = is_current
+            ? icons::icon(IconId::Check, theme::accent(), 14)
+            : (d.is_dac ? icons::icon(IconId::Headphones, theme::textPrimary(), 14)
+                        : icons::icon(IconId::Speaker, theme::textSecondary(), 14));
+        QAction* act = menu.addAction(act_icon, QString::fromStdString(d.name));
         connect(act, &QAction::triggered, this, [this, d]() {
             output_label_ = d.short_label.empty() ? "Auto" : d.short_label;
-            btn_dac_->setText(QStringLiteral("OUT: ") + QString::fromStdString(output_label_) + QStringLiteral(" ▾"));
+            output_is_dac_ = d.is_dac;
+            updateDacButtonUi(d.is_dac);
             engine_.setOutputDevice(d.device);
             saveAllSettings();
         });
         if (d.is_default && !has_dac) {
             menu.addSeparator();
-            QAction* no_dac = menu.addAction(QStringLiteral("DAC: ไม่มี (ไม่พบ DAC ภายนอก)"));
+            QAction* no_dac = menu.addAction(
+                icons::icon(IconId::Info, theme::textDisabled(), 14),
+                QStringLiteral("No external DAC detected"));
             no_dac->setEnabled(false);
             if (devices.size() > 1) menu.addSeparator();
         }
@@ -1044,6 +1575,13 @@ void MainWindow::onClockTick() {
         seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(pos / dur, 0.0, 1.0) * 1000.0)));
     }
     lyrics_view_->setActiveTime(pos);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == lbl_now_playing_ && event->type() == QEvent::Resize) {
+        refreshNowPlayingElide();
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {
@@ -1098,6 +1636,11 @@ void MainWindow::dropEvent(QDropEvent* event) {
     if (!paths.empty()) {
         addPathsAndOptionallyPlay(paths, false);
     }
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    refreshNowPlayingElide();
 }
 
 void MainWindow::changeEvent(QEvent* event) {

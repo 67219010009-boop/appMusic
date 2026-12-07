@@ -39,10 +39,10 @@ private:
     bool dragging_ = false;
 };
 
-// Audacious-style playlist table supporting:
+// Modern dark playlist table supporting:
 // 1. Exact positional drag-and-drop row reordering (including dropping ABOVE row 0)
 // 2. Exact positional external file/folder drag-and-drop insertion
-// 3. Crisp glowing horizontal drop insertion indicator painted on the viewport
+// 3. Crisp studio sky-cyan horizontal drop insertion indicator and centered empty state
 class PlaylistTableWidget : public QTableWidget {
     Q_OBJECT
 

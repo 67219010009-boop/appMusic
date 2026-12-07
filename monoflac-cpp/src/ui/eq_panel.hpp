@@ -4,6 +4,7 @@
 #include <string>
 
 #include <QComboBox>
+#include <QEvent>
 #include <QLabel>
 #include <QPushButton>
 #include <QSlider>
@@ -31,8 +32,12 @@ signals:
     void bandsChanged(const std::array<double, kEqBandCount>& gains);
     void resetRequested();
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     static QString formatDb(double v);
+    void updateDbLabel(QLabel* lbl, double db);
     void updateEnableStyle();
     void selectPresetCombo(const std::string& name);
 
@@ -40,6 +45,8 @@ private:
     bool syncing_ = false;
     std::string preset_name_ = "Flat";
 
+    QLabel* lbl_header_icon_ = nullptr;
+    QLabel* lbl_mode_badge_ = nullptr;
     QPushButton* btn_enable_ = nullptr;
     QComboBox* preset_combo_ = nullptr;
     QPushButton* btn_reset_ = nullptr;

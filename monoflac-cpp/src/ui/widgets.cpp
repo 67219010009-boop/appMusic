@@ -2,20 +2,27 @@
 
 #include <algorithm>
 
+#include <QFont>
 #include <QMimeData>
 #include <QPainter>
+#include <QPen>
+#include <QPointF>
+#include <QRectF>
 #include <QScrollBar>
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QUrl>
 
 #include "core/playlist_store.hpp"
+#include "ui/icons.hpp"
+#include "ui/theme.hpp"
 
 namespace monoflac {
 
 ClickSeekSlider::ClickSeekSlider(Qt::Orientation orientation, QWidget* parent)
     : QSlider(orientation, parent) {
     setFocusPolicy(Qt::NoFocus);
+    setCursor(Qt::PointingHandCursor);
 }
 
 int ClickSeekSlider::valueForMousePos(const QPointF& pos) const {
@@ -175,31 +182,103 @@ void PlaylistTableWidget::clearDropIndicator() {
 
 void PlaylistTableWidget::paintEvent(QPaintEvent* event) {
     QTableWidget::paintEvent(event);
-    if (drop_insert_row_ < 0) return;
+
+    const bool is_empty = (rowCount() == 0);
+    const bool has_drop = (drop_insert_row_ >= 0);
+    if (!is_empty && !has_drop) return;
 
     QPainter p(viewport());
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    int y = 2;
-    if (rowCount() > 0) {
-        if (drop_insert_row_ == 0) {
-            QRect r = visualRect(model()->index(0, 0));
-            y = std::max(2, r.top());
-        } else if (drop_insert_row_ >= rowCount()) {
-            QRect r = visualRect(model()->index(rowCount() - 1, 0));
-            y = std::min(viewport()->height() - 3, r.bottom());
-        } else {
-            QRect r = visualRect(model()->index(drop_insert_row_, 0));
-            y = std::max(2, r.top());
+    if (is_empty) {
+        const QRect vp = viewport()->rect();
+        if (vp.width() >= 140 && vp.height() >= 96) {
+            constexpr qreal kBadgeSize = 52.0;
+            constexpr qreal kIconSize = 26.0;
+            constexpr qreal kTitleHeight = 22.0;
+            constexpr qreal kHintHeight = 36.0;
+            constexpr qreal kTotalHeight = kBadgeSize + 14.0 + kTitleHeight + 4.0 + kHintHeight;
+
+            const qreal cx = vp.width() * 0.5;
+            const qreal top_y = std::max<qreal>(16.0, (vp.height() - kTotalHeight) * 0.5);
+
+            // Subtle circular emblem holding the vector MusicNote icon
+            const QRectF badge_rect(cx - kBadgeSize * 0.5, top_y, kBadgeSize, kBadgeSize);
+            p.setBrush(has_drop ? theme::accentSoft() : theme::bgSurface());
+            p.setPen(QPen(has_drop ? theme::accentBorder() : theme::borderDefault(), 1.0));
+            p.drawEllipse(badge_rect);
+
+            const QRectF icon_rect(
+                cx - kIconSize * 0.5,
+                top_y + (kBadgeSize - kIconSize) * 0.5,
+                kIconSize,
+                kIconSize);
+            icons::paint(&p, icon_rect, IconId::MusicNote,
+                         has_drop ? theme::accent() : theme::textDisabled());
+
+            // Primary title
+            QFont title_font = font();
+            title_font.setPixelSize(14);
+            title_font.setWeight(QFont::DemiBold);
+            p.setFont(title_font);
+            p.setPen(theme::textPrimary());
+            const qreal text_margin = 24.0;
+            const qreal text_w = std::max<qreal>(80.0, vp.width() - text_margin * 2.0);
+            const QRectF title_rect(text_margin, top_y + kBadgeSize + 14.0, text_w, kTitleHeight);
+            p.drawText(title_rect, Qt::AlignHCenter | Qt::AlignVCenter,
+                       QStringLiteral("Playlist is empty"));
+
+            // Muted helper hint
+            QFont hint_font = font();
+            hint_font.setPixelSize(12);
+            hint_font.setWeight(QFont::Normal);
+            p.setFont(hint_font);
+            p.setPen(theme::textMuted());
+            const QRectF hint_rect(text_margin, title_rect.bottom() + 4.0, text_w, kHintHeight);
+            p.drawText(hint_rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                       QStringLiteral("Drop FLAC/audio files here or click Files"));
         }
     }
 
-    const int w = viewport()->width();
-    p.fillRect(0, y - 2, w, 5, QColor(190, 225, 255, 85));
-    p.fillRect(0, y, w, 2, QColor(255, 255, 255, 255));
-    p.setBrush(QColor(255, 255, 255));
-    p.setPen(Qt::NoPen);
-    p.drawEllipse(QPoint(5, y + 1), 3, 3);
+    if (!has_drop) return;
+
+    const int vp_h = viewport()->height();
+    int y = 5;
+    if (rowCount() > 0) {
+        if (drop_insert_row_ == 0) {
+            QRect r = visualRect(model()->index(0, 0));
+            y = r.top();
+        } else if (drop_insert_row_ >= rowCount()) {
+            QRect r = visualRect(model()->index(rowCount() - 1, 0));
+            y = r.bottom();
+        } else {
+            QRect r = visualRect(model()->index(drop_insert_row_, 0));
+            y = r.top();
+        }
+    }
+    if (vp_h >= 12) {
+        y = std::clamp(y, 5, vp_h - 6);
+    }
+
+    const qreal w = static_cast<qreal>(viewport()->width());
+    const qreal line_y = static_cast<qreal>(y);
+
+    // Subtle sky-cyan glow
+    QColor glow_outer = theme::accent();
+    glow_outer.setAlpha(28);
+    p.fillRect(QRectF(0.0, line_y - 4.0, w, 10.0), glow_outer);
+
+    QColor glow_inner = theme::accent();
+    glow_inner.setAlpha(68);
+    p.fillRect(QRectF(0.0, line_y - 2.0, w, 6.0), glow_inner);
+
+    // Solid 2px accent insertion line
+    p.fillRect(QRectF(6.0, line_y, std::max<qreal>(0.0, w - 10.0), 2.0), theme::accent());
+
+    // Crisp 4px left circular node
+    p.setPen(QPen(theme::accentHover(), 1.0));
+    p.setBrush(theme::accent());
+    p.drawEllipse(QPointF(6.0, line_y + 1.0), 4.0, 4.0);
 }
 
 void PlaylistTableWidget::dragEnterEvent(QDragEnterEvent* event) {

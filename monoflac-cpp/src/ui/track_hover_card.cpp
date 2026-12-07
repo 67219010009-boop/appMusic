@@ -1,32 +1,56 @@
 #include "ui/track_hover_card.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
+#include <QRectF>
+#include <QScreen>
+#include <QSizePolicy>
 #include <QVBoxLayout>
+
+#include "ui/theme.hpp"
 
 namespace monoflac {
 
 namespace {
-constexpr int kCoverSize = 108;
-constexpr int kCoverRadius = 6;
-constexpr int kCardWidth = 404;
+constexpr int kCoverSize = 112;
+constexpr int kCoverRadius = theme::kRadiusMd;
+constexpr int kCardWidth = 420;
+constexpr int kShadowGutter = 6;
+constexpr int kTotalWidth = kCardWidth + kShadowGutter * 2;
 
-QFont makeUiFont(int pixel_size, bool bold, bool monospace = false) {
-    QFont f(monospace ? QStringLiteral("monospace") : QStringLiteral("Inter"));
+QFont makeUiFont(int pixel_size, QFont::Weight weight, bool monospace = false) {
+    QFont f(monospace ? QStringLiteral("JetBrains Mono") : QStringLiteral("Inter"));
     if (monospace) f.setStyleHint(QFont::Monospace);
     f.setPixelSize(pixel_size);
-    f.setBold(bold);
+    f.setWeight(weight);
     return f;
+}
+
+QString labelStyleQss(const char* hex_token, int pixel_size, int weight, bool monospace = false) {
+    QString qss = QStringLiteral(
+                      "background: transparent; border: none; color: %1; "
+                      "font-size: %2px; font-weight: %3;")
+                      .arg(QLatin1String(hex_token))
+                      .arg(pixel_size)
+                      .arg(weight);
+    if (monospace) {
+        qss += QStringLiteral(
+            " font-family: \"JetBrains Mono\", \"Fira Code\", \"Cascadia Mono\", monospace;");
+    }
+    return qss;
 }
 
 QString elideTwoLines(const QString& text, const QFontMetrics& fm, int max_width) {
@@ -61,11 +85,15 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
     setAttribute(Qt::WA_ShowWithoutActivating, true);
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
-    setFixedWidth(kCardWidth);
+    setFixedWidth(kTotalWidth);
 
     auto* root = new QHBoxLayout(this);
-    root->setContentsMargins(12, 12, 14, 12);
-    root->setSpacing(12);
+    root->setContentsMargins(
+        kShadowGutter + theme::kSpaceMd,
+        kShadowGutter + theme::kSpaceMd,
+        kShadowGutter + theme::kSpaceLg,
+        kShadowGutter + theme::kSpaceMd);
+    root->setSpacing(theme::kSpaceMd);
 
     cover_lbl_ = new QLabel(this);
     cover_lbl_->setFixedSize(kCoverSize, kCoverSize);
@@ -74,50 +102,55 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
 
     auto* info_col = new QVBoxLayout();
     info_col->setContentsMargins(0, 0, 0, 0);
-    info_col->setSpacing(3);
+    info_col->setSpacing(theme::kSpaceXs);
 
+    // Tier 1: Primary bold track title
     title_lbl_ = new QLabel(this);
     title_lbl_->setTextFormat(Qt::PlainText);
-    title_lbl_->setFont(makeUiFont(13, true));
-    title_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #ffffff;"));
+    title_lbl_->setFont(makeUiFont(14, QFont::Bold));
+    title_lbl_->setStyleSheet(labelStyleQss(theme::kTextPrimary, 14, 700));
     info_col->addWidget(title_lbl_);
 
+    // Tier 2: Secondary artist & album
     artist_lbl_ = new QLabel(this);
     artist_lbl_->setTextFormat(Qt::PlainText);
-    artist_lbl_->setFont(makeUiFont(12, false));
-    artist_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #cfd8e8;"));
+    artist_lbl_->setFont(makeUiFont(12, QFont::Medium));
+    artist_lbl_->setStyleSheet(labelStyleQss(theme::kTextSecondary, 12, 500));
     info_col->addWidget(artist_lbl_);
 
     album_lbl_ = new QLabel(this);
     album_lbl_->setTextFormat(Qt::PlainText);
-    album_lbl_->setFont(makeUiFont(11, false));
-    album_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #8c97ad;"));
+    album_lbl_->setFont(makeUiFont(11, QFont::Normal));
+    album_lbl_->setStyleSheet(labelStyleQss(theme::kTextSecondary, 11, 400));
     info_col->addWidget(album_lbl_);
 
-    info_col->addSpacing(3);
+    info_col->addSpacing(2);
     auto* sep = new QFrame(this);
+    sep->setObjectName(QStringLiteral("hSep"));
     sep->setFrameShape(QFrame::NoFrame);
     sep->setFixedHeight(1);
-    sep->setStyleSheet(QStringLiteral("background-color: #2c3447; border: none;"));
     info_col->addWidget(sep);
-    info_col->addSpacing(3);
+    info_col->addSpacing(2);
 
+    // Monospace #specBadge technical format pill styled by kSleekDarkQss (NO [HI-RES] text badge)
     format_lbl_ = new QLabel(this);
+    format_lbl_->setObjectName(QStringLiteral("specBadge"));
     format_lbl_->setTextFormat(Qt::PlainText);
-    format_lbl_->setFont(makeUiFont(11, true, true));
-    format_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #dce4f2;"));
-    info_col->addWidget(format_lbl_);
+    format_lbl_->setFont(makeUiFont(11, QFont::DemiBold, true));
+    format_lbl_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    info_col->addWidget(format_lbl_, 0, Qt::AlignLeft);
 
+    // Tier 3: Muted duration / channel / size & filename
     details_lbl_ = new QLabel(this);
     details_lbl_->setTextFormat(Qt::PlainText);
-    details_lbl_->setFont(makeUiFont(11, false, true));
-    details_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #9ea9bf;"));
+    details_lbl_->setFont(makeUiFont(11, QFont::Normal, true));
+    details_lbl_->setStyleSheet(labelStyleQss(theme::kTextMuted, 11, 400, true));
     info_col->addWidget(details_lbl_);
 
     filename_lbl_ = new QLabel(this);
     filename_lbl_->setTextFormat(Qt::PlainText);
-    filename_lbl_->setFont(makeUiFont(10, false, true));
-    filename_lbl_->setStyleSheet(QStringLiteral("background: transparent; color: #717b91;"));
+    filename_lbl_->setFont(makeUiFont(10, QFont::Normal, true));
+    filename_lbl_->setStyleSheet(labelStyleQss(theme::kTextMuted, 10, 400, true));
     info_col->addWidget(filename_lbl_);
 
     info_col->addStretch(1);
@@ -146,7 +179,9 @@ QPixmap TrackHoverCard::makeRoundedCover(const QPixmap& src, int size, int radiu
     p.drawPixmap(0, 0, cropped);
 
     p.setClipping(false);
-    p.setPen(QPen(QColor(95, 108, 138, 165), 1.0));
+    QColor rim = theme::borderStrong();
+    rim.setAlpha(190);
+    p.setPen(QPen(rim, 1.0));
     p.drawPath(clip);
     return out;
 }
@@ -162,29 +197,48 @@ QPixmap TrackHoverCard::makePlaceholderVinyl(int size, int radius, qreal dpr) {
 
     QPainterPath card;
     card.addRoundedRect(QRectF(0.5, 0.5, size - 1.0, size - 1.0), radius, radius);
-    QLinearGradient bg(0, 0, 0, size);
-    bg.setColorAt(0.0, QColor("#1b202c"));
-    bg.setColorAt(1.0, QColor("#0d0f15"));
+    QLinearGradient bg(0.0, 0.0, 0.0, static_cast<qreal>(size));
+    bg.setColorAt(0.0, theme::bgElevated());
+    bg.setColorAt(1.0, theme::bgBase());
     p.fillPath(card, bg);
 
-    QPointF center(size / 2.0, size / 2.0);
-    p.setPen(QPen(QColor(72, 82, 104, 150), 1.2));
-    p.setBrush(QColor("#11141c"));
-    p.drawEllipse(center, size * 0.36, size * 0.36);
+    const QPointF center(size * 0.5, size * 0.5);
 
-    p.setPen(QPen(QColor(55, 63, 82, 120), 1.0));
+    // Outer matte vinyl platter
+    QColor disc_rim = theme::borderStrong();
+    disc_rim.setAlpha(185);
+    p.setPen(QPen(disc_rim, 1.2));
+    p.setBrush(theme::bgBase());
+    p.drawEllipse(center, size * 0.37, size * 0.37);
+
+    // Concentric micro-grooves
+    QColor groove = theme::borderDefault();
+    groove.setAlpha(140);
+    p.setPen(QPen(groove, 0.9));
     p.setBrush(Qt::NoBrush);
-    p.drawEllipse(center, size * 0.28, size * 0.28);
-    p.drawEllipse(center, size * 0.20, size * 0.20);
+    p.drawEllipse(center, size * 0.30, size * 0.30);
+    p.drawEllipse(center, size * 0.23, size * 0.23);
 
-    p.setPen(QPen(QColor(180, 194, 218, 180), 1.0));
-    p.setBrush(QColor("#232938"));
-    p.drawEllipse(center, size * 0.11, size * 0.11);
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor("#0a0c11"));
-    p.drawEllipse(center, 3.0, 3.0);
+    // Subtle accent halo & center ring
+    QColor accent_glow = theme::accent();
+    accent_glow.setAlpha(46);
+    p.setPen(QPen(accent_glow, 2.0));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(center, size * 0.145, size * 0.145);
 
-    p.setPen(QPen(QColor(68, 78, 100, 150), 1.0));
+    QColor accent_ring = theme::accent();
+    accent_ring.setAlpha(210);
+    p.setPen(QPen(accent_ring, 1.35));
+    p.setBrush(theme::accentSoft());
+    p.drawEllipse(center, size * 0.135, size * 0.135);
+
+    // Spindle hole
+    p.setPen(QPen(theme::borderDefault(), 0.8));
+    p.setBrush(theme::bgBase());
+    p.drawEllipse(center, 3.2, 3.2);
+
+    // Outer cover rim
+    p.setPen(QPen(theme::borderDefault(), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawPath(card);
     return out;
@@ -216,7 +270,8 @@ QPixmap TrackHoverCard::loadOrBuildCoverPixmap(const std::string& file_path, qre
 }
 
 void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_in_parent) {
-    const int text_max_w = kCardWidth - kCoverSize - 42;
+    const int text_max_w = kCardWidth - kCoverSize - theme::kSpaceMd - theme::kSpaceMd - theme::kSpaceLg;
+    const int badge_text_max_w = std::max(60, text_max_w - 18);
     const qreal dpr = parentWidget() ? parentWidget()->devicePixelRatioF() : devicePixelRatioF();
 
     if (last_path_ != track.path || !isVisible()) {
@@ -238,7 +293,7 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         QFontMetrics album_fm(album_lbl_->font());
         album_lbl_->setText(album_fm.elidedText(QString::fromStdString(album_str), Qt::ElideRight, text_max_w));
 
-        // Clean technical format line (NO [HI-RES] badge)
+        // Clean technical format pill (NO [HI-RES] badge)
         std::string codec = track.codec;
         if (codec.empty()) {
             std::string ext = std::filesystem::path(track.path).extension().string();
@@ -249,13 +304,14 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         std::string spec = track.formatSpec();
         std::string fmt_line = (spec == codec) ? codec : (codec + " • " + spec);
         QFontMetrics fmt_fm(format_lbl_->font());
-        format_lbl_->setText(fmt_fm.elidedText(QString::fromStdString(fmt_line), Qt::ElideRight, text_max_w));
+        format_lbl_->setText(fmt_fm.elidedText(QString::fromStdString(fmt_line), Qt::ElideRight, badge_text_max_w));
 
         std::string dur_str = (track.duration > 0.0) ? formatSeconds(track.duration) : "--:--";
         std::string details = formatChannelLayout(track.channels)
             + " • " + dur_str
             + " • " + formatFileSize(track.file_size);
-        details_lbl_->setText(QString::fromStdString(details));
+        QFontMetrics det_fm(details_lbl_->font());
+        details_lbl_->setText(det_fm.elidedText(QString::fromStdString(details), Qt::ElideRight, text_max_w));
 
         std::string fname = std::filesystem::path(track.path).filename().string();
         QFontMetrics fn_fm(filename_lbl_->font());
@@ -264,19 +320,36 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         adjustSize();
     }
 
-    // Compute popup position cleanly inside parent window bounds (100% safe on Wayland/Hyprland + X11)
-    QPoint local_pos(anchor_in_parent.x() + 18, anchor_in_parent.y() + 16);
+    // Compute popup position cleanly inside parent window bounds (safe on Wayland/Hyprland + X11)
+    const int margin = std::max(2, theme::kSpaceSm - kShadowGutter);
+    QPoint local_pos(anchor_in_parent.x() + 18 - kShadowGutter,
+                     anchor_in_parent.y() + 16 - kShadowGutter);
     if (QWidget* parent = parentWidget()) {
         const int pw = parent->width();
         const int ph = parent->height();
-        if (local_pos.x() + width() > pw - 8) {
-            local_pos.setX(std::max(8, anchor_in_parent.x() - width() - 16));
+        if (local_pos.x() + width() > pw - margin) {
+            local_pos.setX(anchor_in_parent.x() - width() - 16 + kShadowGutter);
         }
-        if (local_pos.y() + height() > ph - 8) {
-            local_pos.setY(std::max(8, anchor_in_parent.y() - height() - 12));
+        if (local_pos.y() + height() > ph - margin) {
+            local_pos.setY(anchor_in_parent.y() - height() - 12 + kShadowGutter);
         }
+        local_pos.setX(std::clamp(local_pos.x(), margin, std::max(margin, pw - width() - margin)));
+        local_pos.setY(std::clamp(local_pos.y(), margin, std::max(margin, ph - height() - margin)));
         move(parent->mapToGlobal(local_pos));
     } else {
+        if (QScreen* screen = QGuiApplication::screenAt(anchor_in_parent)) {
+            const QRect avail = screen->availableGeometry();
+            if (local_pos.x() + width() > avail.right() - margin) {
+                local_pos.setX(anchor_in_parent.x() - width() - 16 + kShadowGutter);
+            }
+            if (local_pos.y() + height() > avail.bottom() - margin) {
+                local_pos.setY(anchor_in_parent.y() - height() - 12 + kShadowGutter);
+            }
+            local_pos.setX(std::clamp(local_pos.x(), avail.left() + margin,
+                                      std::max(avail.left() + margin, avail.right() - width() - margin)));
+            local_pos.setY(std::clamp(local_pos.y(), avail.top() + margin,
+                                      std::max(avail.top() + margin, avail.bottom() - height() - margin)));
+        }
         move(local_pos);
     }
 
@@ -295,21 +368,57 @@ void TrackHoverCard::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    QRectF r(0.5, 0.5, width() - 1.0, height() - 1.0);
-    QPainterPath path;
-    path.addRoundedRect(r, 8.0, 8.0);
+    const QRectF card_rect(
+        kShadowGutter + 0.5,
+        kShadowGutter + 0.5,
+        width() - kShadowGutter * 2.0 - 1.0,
+        height() - kShadowGutter * 2.0 - 1.0);
+    const qreal radius = static_cast<qreal>(theme::kRadiusLg);
 
-    QLinearGradient bg(0, 0, 0, height());
-    bg.setColorAt(0.0, QColor(28, 33, 44, 248));
-    bg.setColorAt(0.5, QColor(18, 21, 29, 248));
-    bg.setColorAt(1.0, QColor(13, 15, 21, 250));
-    p.fillPath(path, bg);
+    // Soft 3-pass rounded drop shadow within the 6px transparent shadow gutter
+    p.setPen(Qt::NoPen);
+    const struct ShadowPass {
+        qreal left_right;
+        qreal top;
+        qreal bottom;
+        int alpha;
+    } passes[3] = {
+        {4.5, 3.5, 5.5, 28},
+        {2.5, 1.5, 3.5, 48},
+        {1.0, 0.5, 1.5, 72},
+    };
+    for (const auto& pass : passes) {
+        QColor shadow = theme::onAccent();
+        shadow.setAlpha(pass.alpha);
+        p.setBrush(shadow);
+        const QRectF sr = card_rect.adjusted(-pass.left_right, -pass.top, pass.left_right, pass.bottom);
+        p.drawRoundedRect(sr, radius + pass.left_right, radius + pass.left_right);
+    }
 
-    p.setPen(QPen(QColor(115, 130, 164, 90), 1.0));
-    p.drawLine(QPointF(10, 1.5), QPointF(width() - 10, 1.5));
+    // Layered dark card surface (bgCard -> bgElevated)
+    QPainterPath card_path;
+    card_path.addRoundedRect(card_rect, radius, radius);
 
-    p.setPen(QPen(QColor(64, 74, 98, 220), 1.0));
-    p.drawPath(path);
+    QColor top_bg = theme::bgCard();
+    top_bg.setAlpha(250);
+    QColor bot_bg = theme::bgElevated();
+    bot_bg.setAlpha(252);
+    QLinearGradient bg(card_rect.topLeft(), card_rect.bottomLeft());
+    bg.setColorAt(0.0, top_bg);
+    bg.setColorAt(1.0, bot_bg);
+    p.fillPath(card_path, bg);
+
+    // Subtle top edge highlight
+    QColor sheen = theme::textPrimary();
+    sheen.setAlpha(18);
+    p.setPen(QPen(sheen, 1.0));
+    p.drawLine(QPointF(card_rect.left() + radius, card_rect.top() + 1.0),
+               QPointF(card_rect.right() - radius, card_rect.top() + 1.0));
+
+    // Crisp elevated card rim
+    p.setPen(QPen(theme::borderStrong(), 1.0));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(card_path);
 }
 
 }  // namespace monoflac

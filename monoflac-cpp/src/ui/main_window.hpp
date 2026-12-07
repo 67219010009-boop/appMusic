@@ -6,6 +6,7 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QSplitter>
 #include <QTabBar>
 #include <QTimer>
@@ -30,9 +31,11 @@ public:
     void addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
@@ -42,10 +45,22 @@ private:
     void refreshPlaylistTabs();
     void loadActivePlaylistTable();
     void updateTrackCountLabel();
+    void updateTrackActionStates();
+    void updatePlayPauseUi(PlaybackState st);
+    void updateVolumeUi(int vol_pct);
+    void updateEqToggleUi(bool visible);
+    void updateLyricsToggleUi(bool visible);
     void updatePlayModeUi();
     void updateShuffleUi();
+    void updateDacButtonUi(bool is_dac);
+    void setNowPlayingText(const QString& text, bool is_error = false);
+    void refreshNowPlayingElide();
     void saveAllSettings();
     double effectiveDuration() const;
+
+    void openNewPlaylistDialog();
+    void confirmDeletePlaylist();
+    void showAboutDialog();
 
     bool playTrackAtIndex(int index, const std::string& playlist_name = "");
     void insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play);
@@ -69,6 +84,9 @@ private:
 
     std::string playing_playlist_ = "Default";
     std::string output_label_ = "Auto";
+    bool output_is_dac_ = false;
+    QString now_playing_full_text_ = QStringLiteral("Ready");
+    bool now_playing_is_error_ = false;
     int current_track_index_ = -1;
     double known_track_duration_ = 0.0;
     int play_mode_ = 1;  // 0 = Off, 1 = Loop All, 2 = Repeat One
@@ -87,14 +105,17 @@ private:
     QLabel* lbl_elapsed_ = nullptr;
     ClickSeekSlider* seek_slider_ = nullptr;
     QLabel* lbl_total_ = nullptr;
-    QPushButton* btn_vol_down_ = nullptr;
+    QPushButton* btn_mute_ = nullptr;
     ClickSeekSlider* vol_slider_ = nullptr;
-    QPushButton* btn_vol_up_ = nullptr;
+    QLabel* lbl_vol_pct_ = nullptr;
     QPushButton* btn_eq_toggle_ = nullptr;
     QPushButton* btn_lrc_toggle_ = nullptr;
+    QPushButton* btn_about_ = nullptr;
 
     // Tab bar row
     QTabBar* tab_bar_ = nullptr;
+    QPushButton* btn_add_pl_ = nullptr;
+    QPushButton* btn_del_pl_ = nullptr;
     QPushButton* btn_move_up_ = nullptr;
     QPushButton* btn_move_down_ = nullptr;
     QPushButton* btn_play_mode_ = nullptr;
@@ -110,6 +131,7 @@ private:
     EqPanel* eq_panel_ = nullptr;
 
     // Status bar
+    QLabel* lbl_now_playing_icon_ = nullptr;
     QLabel* lbl_now_playing_ = nullptr;
     QLabel* lbl_track_count_ = nullptr;
     QLabel* lbl_audio_spec_ = nullptr;
