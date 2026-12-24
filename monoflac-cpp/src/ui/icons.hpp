@@ -49,7 +49,10 @@ enum class IconId {
     Power,
     Info,
     MusicNote,
-    NowPlaying
+    NowPlaying,
+    Expand,
+    Collapse,
+    BoxSelect
 };
 
 namespace icons {
@@ -419,6 +422,41 @@ inline void paint(QPainter* painter, const QRectF& rect, IconId id, const QColor
             painter->drawRoundedRect(QRectF(4.2, 10.5, 3.4, 9.0), 1.7, 1.7);
             painter->drawRoundedRect(QRectF(10.3, 4.5, 3.4, 15.0), 1.7, 1.7);
             painter->drawRoundedRect(QRectF(16.4, 8.0, 3.4, 11.5), 1.7, 1.7);
+            break;
+        }
+        case IconId::Expand: {
+            painter->drawLine(QPointF(14.5, 4.5), QPointF(19.5, 4.5));
+            painter->drawLine(QPointF(19.5, 4.5), QPointF(19.5, 9.5));
+            painter->drawLine(QPointF(19.5, 4.5), QPointF(13.5, 10.5));
+            painter->drawLine(QPointF(9.5, 19.5), QPointF(4.5, 19.5));
+            painter->drawLine(QPointF(4.5, 19.5), QPointF(4.5, 14.5));
+            painter->drawLine(QPointF(4.5, 19.5), QPointF(10.5, 13.5));
+            break;
+        }
+        case IconId::Collapse: {
+            painter->drawLine(QPointF(13.5, 5.5), QPointF(13.5, 10.5));
+            painter->drawLine(QPointF(13.5, 10.5), QPointF(18.5, 10.5));
+            painter->drawLine(QPointF(19.5, 4.5), QPointF(13.5, 10.5));
+            painter->drawLine(QPointF(10.5, 18.5), QPointF(10.5, 13.5));
+            painter->drawLine(QPointF(10.5, 13.5), QPointF(5.5, 13.5));
+            painter->drawLine(QPointF(4.5, 19.5), QPointF(10.5, 13.5));
+            break;
+        }
+        case IconId::BoxSelect: {
+            // Dashed corner-bracket marquee selection icon
+            painter->drawLine(QPointF(4.5, 8.5), QPointF(4.5, 4.5));
+            painter->drawLine(QPointF(4.5, 4.5), QPointF(8.5, 4.5));
+            painter->drawLine(QPointF(15.5, 4.5), QPointF(19.5, 4.5));
+            painter->drawLine(QPointF(19.5, 4.5), QPointF(19.5, 8.5));
+            painter->drawLine(QPointF(19.5, 15.5), QPointF(19.5, 19.5));
+            painter->drawLine(QPointF(19.5, 19.5), QPointF(15.5, 19.5));
+            painter->drawLine(QPointF(8.5, 19.5), QPointF(4.5, 19.5));
+            painter->drawLine(QPointF(4.5, 19.5), QPointF(4.5, 15.5));
+            QColor fill = color;
+            fill.setAlpha(45);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(fill);
+            painter->drawRoundedRect(QRectF(8.0, 8.0, 8.0, 8.0), 1.5, 1.5);
             break;
         }
     }

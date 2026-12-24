@@ -14,6 +14,9 @@
 #include "core/metadata.hpp"
 #include "core/playlist_store.hpp"
 
+#include <QByteArray>
+#include <QUrl>
+
 using namespace monoflac;
 
 namespace {
@@ -133,6 +136,177 @@ void testLrcParserAndEmbeddedFallback() {
     assert(unsynced[0].text == "Line A");
     assert(findActiveLyricIndex(unsynced, 5.0) == -1);
     std::cout << "[PASS] testLrcParserAndEmbeddedFallback\n";
+}
+
+void testAppleMusicEnhancedLrcAndSubtitles() {
+    // 1. Classic ELRC word timing
+    auto classic = parseLrcContent("[00:05.00]v1: <00:05.00>Hello <00:05.50>World\n");
+    assert(classic.size() == 1);
+    assert(classic[0].voice == "v1");
+    assert(classic[0].text == "Hello World");
+    assert(hasWordTiming(classic));
+    assert(classic[0].words.size() == 2);
+    assert(classic[0].words[0].text == "Hello ");
+    assert(std::abs(classic[0].words[0].start_sec - 5.0) < 1e-3);
+    assert(std::abs(classic[0].words[0].end_sec - 5.5) < 1e-3);
+    assert(classic[0].words[1].text == "World");
+    assert(classic[0].words[1].end_sec > classic[0].words[1].start_sec);
+
+    // 2. Mornye paired-tag syllable ELRC + plain sidecars (with +-15ms tolerance) + duet voice v2
+    std::string mornye =
+        "[ti:言って。]\n"
+        "[x-romanized:23834:ano ne, watashi]\n"
+        "[x-translated:23849:You know, I]\n"
+        "[x-translated-th:23860:นี่นะ ฉัน]\n"
+        "[00:23.849]v1:<00:23.849>あのね、<00:24.497><00:26.395>私<00:27.265>\n"
+        "[00:28.000]v2:<00:28.000>君<00:28.500>\n";
+    auto lines = parseLrcContent(mornye);
+    assert(lines.size() == 2);
+    assert(lines[0].voice == "v1");
+    assert(lines[0].text == "あのね、私");
+    assert(lines[0].words.size() == 2);
+    assert(lines[0].words[0].text == "あのね、");
+    assert(std::abs(lines[0].words[0].start_sec - 23.849) < 1e-3);
+    assert(std::abs(lines[0].words[0].end_sec - 24.497) < 1e-3);
+    assert(lines[0].words[1].text == "私");
+    assert(std::abs(lines[0].words[1].start_sec - 26.395) < 1e-3);
+    assert(std::abs(lines[0].words[1].end_sec - 27.265) < 1e-3);
+    assert(lines[0].romaji == "ano ne, watashi");
+    assert(lines[0].translation_en == "You know, I");
+    assert(lines[0].translation_th == "นี่นะ ฉัน");
+    assert(lines[1].voice == "v2");
+
+    // 3. Base64 sidecars + x-romaji-words JSON array
+    QByteArray b64_ro = QByteArray("anata wa").toBase64();
+    QByteArray b64_en = QByteArray("You are").toBase64();
+    QByteArray b64_th = QByteArray("เธอคือ").toBase64();
+    QByteArray b64_rw = QByteArray(
+        "[{\"text\":\"ana\",\"startTimeMs\":8999,\"endTimeMs\":9400},"
+        "{\"text\":\"ta\",\"startTimeMs\":9400,\"endTimeMs\":9900}]").toBase64();
+    std::string b64_lrc =
+        "[x-romaji:8999:" + b64_ro.toStdString() + "]\n"
+        "[x-translation:8999:" + b64_en.toStdString() + "]\n"
+        "[x-translation-th:8999:" + b64_th.toStdString() + "]\n"
+        "[x-romaji-words:8999:" + b64_rw.toStdString() + "]\n"
+        "[00:08.999]貴方は\n";
+    auto blines = parseLrcContent(b64_lrc);
+    assert(blines.size() == 1);
+    assert(blines[0].romaji == "anata wa");
+    assert(blines[0].translation_en == "You are");
+    assert(blines[0].translation_th == "เธอคือ");
+    assert(blines[0].romaji_words.size() == 2);
+    assert(blines[0].romaji_words[0].text == "ana");
+    assert(std::abs(blines[0].romaji_words[1].end_sec - 9.9) < 1e-3);
+
+    // 4. AppSettings round-trip for lyrics subtitle toggles
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / "monoflac_lyrics_settings_test";
+    fs::remove_all(tmp_dir);
+    PlaylistStore store(tmp_dir.string());
+    AppSettings s;
+    s.lyrics_show_romaji = false;
+    s.lyrics_show_th = true;
+    s.lyrics_show_en = true;
+    store.saveSettings(s);
+    AppSettings loaded = store.loadSettings();
+    assert(loaded.lyrics_show_romaji == false);
+    assert(loaded.lyrics_show_th == true);
+    assert(loaded.lyrics_show_en == true);
+    fs::remove_all(tmp_dir);
+
+    std::cout << "[PASS] testAppleMusicEnhancedLrcAndSubtitles\n";
+}
+
+void testMultiSelectMoveRemoveAndClipboardRoundTrip() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / "monoflac_multiselect_test";
+    fs::remove_all(tmp_dir);
+
+    PlaylistStore store(tmp_dir.string());
+    std::vector<TrackInfo> initial;
+    for (const char* name : {"A", "B", "C", "D", "E"}) {
+        TrackInfo t;
+        t.path = std::string("/music/") + name + ".flac";
+        t.title = name;
+        initial.push_back(std::move(t));
+    }
+    store.insertTracksAt("Default", 0, initial);
+
+    // Move non-contiguous {0 (A), 2 (C)} to end (insert_row = 5) -> B, D, E, A, C
+    std::vector<int> moved_rows = {0, 2};
+    std::vector<int> new_rows;
+    assert(store.moveTracks("Default", moved_rows, 5, &new_rows));
+    assert((new_rows == std::vector<int>{3, 4}));
+    assert(store.tracks("Default")[0].title == "B");
+    assert(store.tracks("Default")[1].title == "D");
+    assert(store.tracks("Default")[2].title == "E");
+    assert(store.tracks("Default")[3].title == "A");
+    assert(store.tracks("Default")[4].title == "C");
+    assert(PlaylistStore::remapIndexAfterMultiMove(0, moved_rows, 5) == 3);
+    assert(PlaylistStore::remapIndexAfterMultiMove(1, moved_rows, 5) == 0);
+    assert(PlaylistStore::remapIndexAfterMultiMove(2, moved_rows, 5) == 4);
+    assert(PlaylistStore::remapIndexAfterMultiMove(3, moved_rows, 5) == 1);
+    assert(PlaylistStore::remapIndexAfterMultiMove(4, moved_rows, 5) == 2);
+
+    // Move {3 (A), 4 (C)} to top (insert_row = 0) -> A, C, B, D, E
+    std::vector<int> moved_rows2 = {3, 4};
+    assert(store.moveTracks("Default", moved_rows2, 0, &new_rows));
+    assert((new_rows == std::vector<int>{0, 1}));
+    assert(store.tracks("Default")[0].title == "A");
+    assert(store.tracks("Default")[1].title == "C");
+    assert(store.tracks("Default")[2].title == "B");
+    assert(PlaylistStore::remapIndexAfterMultiMove(4, moved_rows2, 0) == 1);
+    assert(PlaylistStore::remapIndexAfterMultiMove(0, moved_rows2, 0) == 2);
+
+    // Moving contiguous {0, 1} to insert_row=1 or 2 is a no-op
+    assert(!store.moveTracks("Default", {0, 1}, 2, &new_rows));
+    assert(!store.moveTracks("Default", {0, 1}, 0, &new_rows));
+
+    // Move {0 (A), 3 (D)} to middle (insert_row = 3) -> C, B, A, D, E
+    assert(store.moveTracks("Default", {0, 3}, 3, &new_rows));
+    assert((new_rows == std::vector<int>{2, 3}));
+    assert(store.tracks("Default")[0].title == "C");
+    assert(store.tracks("Default")[1].title == "B");
+    assert(store.tracks("Default")[2].title == "A");
+    assert(store.tracks("Default")[3].title == "D");
+    assert(store.tracks("Default")[4].title == "E");
+    assert(PlaylistStore::remapIndexAfterMultiMove(4, {0, 3}, 3) == 4);
+    assert(PlaylistStore::remapIndexAfterMultiMove(1, {0, 3}, 3) == 0);
+    assert(PlaylistStore::remapIndexAfterMultiMove(3, {0, 3}, 3) == 3);
+
+    // Remove multiple rows {0 (C), 2 (A)} -> B, D, E
+    assert(store.removeTracks("Default", {0, 2}) == 2);
+    assert(store.tracks("Default").size() == 3);
+    assert(store.tracks("Default")[0].title == "B");
+    assert(store.tracks("Default")[1].title == "D");
+    assert(store.tracks("Default")[2].title == "E");
+    assert(PlaylistStore::remapIndexAfterMultiRemove(0, {0, 2}) == -1);
+    assert(PlaylistStore::remapIndexAfterMultiRemove(2, {0, 2}) == -1);
+    assert(PlaylistStore::remapIndexAfterMultiRemove(1, {0, 2}) == 0);
+    assert(PlaylistStore::remapIndexAfterMultiRemove(3, {0, 2}) == 1);
+    assert(PlaylistStore::remapIndexAfterMultiRemove(4, {0, 2}) == 2);
+
+    // Clipboard round-trip with Unicode Thai/Japanese filenames (Audacious / Nautilus format)
+    std::vector<std::string> orig_paths = {
+        "/home/user/Music/1.03. 言って。.flac",
+        "/home/user/Music/เพลงไทย ทดสอบ.flac",
+    };
+    std::vector<std::string> urls;
+    std::string gnome = "copy";
+    std::string plain;
+    for (const auto& p : orig_paths) {
+        QUrl u = QUrl::fromLocalFile(QString::fromStdString(p));
+        std::string enc = u.toEncoded().toStdString();
+        urls.push_back(enc);
+        gnome += "\n" + enc;
+        if (!plain.empty()) plain += "\n";
+        plain += p;
+    }
+    auto parsed = parseClipboardPaths(urls, gnome, plain);
+    assert(parsed == orig_paths);
+
+    fs::remove_all(tmp_dir);
+    std::cout << "[PASS] testMultiSelectMoveRemoveAndClipboardRoundTrip\n";
 }
 
 void testMetadataFormatSpec() {
@@ -466,9 +640,11 @@ void testAudioEngineRealSeekWhilePlayingAndPaused() {
 int main() {
     testEqualizerBypassAndResponse();
     testLrcParserAndEmbeddedFallback();
+    testAppleMusicEnhancedLrcAndSubtitles();
     testMetadataFormatSpec();
     testCoverArtExtractionAndSiblingFallback();
     testPlaylistStoreReorderAndPersistence();
+    testMultiSelectMoveRemoveAndClipboardRoundTrip();
     testClipboardPathParsing();
     testPipeWireSinkParsing();
     testAudioEngineRealSeekWhilePlayingAndPaused();

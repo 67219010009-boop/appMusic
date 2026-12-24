@@ -121,6 +121,27 @@ bool PlaylistStore::removeTrack(const std::string& playlist_name, int index) {
     return true;
 }
 
+int PlaylistStore::removeTracks(const std::string& playlist_name, const std::vector<int>& rows) {
+    auto it = playlists_.find(playlist_name);
+    if (it == playlists_.end() || rows.empty()) return 0;
+    auto& list = it->second;
+    const int n = static_cast<int>(list.size());
+
+    std::vector<int> unique;
+    unique.reserve(rows.size());
+    for (int r : rows) {
+        if (r >= 0 && r < n) unique.push_back(r);
+    }
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    if (unique.empty()) return 0;
+
+    for (auto rit = unique.rbegin(); rit != unique.rend(); ++rit) {
+        list.erase(list.begin() + *rit);
+    }
+    return static_cast<int>(unique.size());
+}
+
 bool PlaylistStore::moveTrack(const std::string& playlist_name, int src, int dst) {
     auto it = playlists_.find(playlist_name);
     if (it == playlists_.end()) return false;
@@ -134,12 +155,135 @@ bool PlaylistStore::moveTrack(const std::string& playlist_name, int src, int dst
     return true;
 }
 
+bool PlaylistStore::moveTracks(
+    const std::string& playlist_name,
+    const std::vector<int>& rows,
+    int insert_row,
+    std::vector<int>* out_new_rows) {
+    auto it = playlists_.find(playlist_name);
+    if (it == playlists_.end() || rows.empty()) return false;
+    auto& list = it->second;
+    const int n = static_cast<int>(list.size());
+
+    std::vector<int> unique;
+    unique.reserve(rows.size());
+    for (int r : rows) {
+        if (r >= 0 && r < n) unique.push_back(r);
+    }
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    if (unique.empty()) return false;
+
+    const int clamped_insert = std::clamp(insert_row, 0, n);
+    int before_count = 0;
+    for (int r : unique) {
+        if (r < clamped_insert) ++before_count;
+    }
+    const int adjusted_insert = clamped_insert - before_count;
+
+    // Check if the order is already identical (no-op drop)
+    bool is_contiguous = (unique.back() - unique.front() + 1 == static_cast<int>(unique.size()));
+    if (is_contiguous && adjusted_insert == unique.front()) {
+        if (out_new_rows) *out_new_rows = unique;
+        return false;
+    }
+
+    std::vector<bool> moving(static_cast<size_t>(n), false);
+    for (int r : unique) moving[static_cast<size_t>(r)] = true;
+
+    std::vector<TrackInfo> extracted;
+    extracted.reserve(unique.size());
+    std::vector<TrackInfo> remaining;
+    remaining.reserve(static_cast<size_t>(n) - unique.size());
+    for (int i = 0; i < n; ++i) {
+        if (moving[static_cast<size_t>(i)]) {
+            extracted.push_back(std::move(list[static_cast<size_t>(i)]));
+        } else {
+            remaining.push_back(std::move(list[static_cast<size_t>(i)]));
+        }
+    }
+
+    std::vector<TrackInfo> result;
+    result.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < adjusted_insert; ++i) {
+        result.push_back(std::move(remaining[static_cast<size_t>(i)]));
+    }
+    for (auto& t : extracted) {
+        result.push_back(std::move(t));
+    }
+    for (size_t i = static_cast<size_t>(adjusted_insert); i < remaining.size(); ++i) {
+        result.push_back(std::move(remaining[i]));
+    }
+
+    list = std::move(result);
+    if (out_new_rows) {
+        out_new_rows->clear();
+        out_new_rows->reserve(unique.size());
+        for (size_t k = 0; k < unique.size(); ++k) {
+            out_new_rows->push_back(adjusted_insert + static_cast<int>(k));
+        }
+    }
+    return true;
+}
+
 int PlaylistStore::remapIndexAfterMove(int active_idx, int src, int dst) {
     if (active_idx < 0 || src == dst) return active_idx;
     if (active_idx == src) return dst;
     if (src < dst && active_idx > src && active_idx <= dst) return active_idx - 1;
     if (src > dst && active_idx >= dst && active_idx < src) return active_idx + 1;
     return active_idx;
+}
+
+int PlaylistStore::remapIndexAfterMultiMove(
+    int active_idx, const std::vector<int>& moved_rows, int insert_row) {
+    if (active_idx < 0 || moved_rows.empty()) return active_idx;
+
+    std::vector<int> unique;
+    unique.reserve(moved_rows.size());
+    for (int r : moved_rows) {
+        if (r >= 0) unique.push_back(r);
+    }
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+    if (unique.empty()) return active_idx;
+
+    const int clamped_insert = std::max(0, insert_row);
+    int moved_before_insert = 0;
+    int moved_before_active = 0;
+    int pos_in_moved = -1;
+    for (size_t k = 0; k < unique.size(); ++k) {
+        int r = unique[k];
+        if (r < clamped_insert) ++moved_before_insert;
+        if (r < active_idx) ++moved_before_active;
+        if (r == active_idx) pos_in_moved = static_cast<int>(k);
+    }
+    const int adjusted_insert = clamped_insert - moved_before_insert;
+    if (pos_in_moved >= 0) {
+        return adjusted_insert + pos_in_moved;
+    }
+    const int non_moved_before = active_idx - moved_before_active;
+    if (non_moved_before < adjusted_insert) {
+        return non_moved_before;
+    }
+    return non_moved_before + static_cast<int>(unique.size());
+}
+
+int PlaylistStore::remapIndexAfterMultiRemove(int active_idx, const std::vector<int>& removed_rows) {
+    if (active_idx < 0) return -1;
+    std::vector<int> unique;
+    unique.reserve(removed_rows.size());
+    for (int r : removed_rows) {
+        if (r >= 0) unique.push_back(r);
+    }
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+
+    int removed_before = 0;
+    for (int r : unique) {
+        if (r == active_idx) return -1;
+        if (r < active_idx) ++removed_before;
+    }
+    return active_idx - removed_before;
 }
 
 int PlaylistStore::remapIndexAfterInsert(int active_idx, int insert_row, int count) {
@@ -281,6 +425,9 @@ AppSettings PlaylistStore::loadSettings() const {
             s.output_label = o.value("output_label").toString("Auto").toStdString();
             if (s.output_device.empty()) s.output_device = "default";
             if (s.output_label.empty()) s.output_label = "Auto";
+            s.lyrics_show_romaji = o.value("lyrics_show_romaji").toBool(true);
+            s.lyrics_show_th = o.value("lyrics_show_th").toBool(true);
+            s.lyrics_show_en = o.value("lyrics_show_en").toBool(false);
             QJsonArray bands = o.value("eq_bands").toArray();
             if (bands.size() == kEqBandCount) {
                 for (int i = 0; i < kEqBandCount; ++i) {
@@ -300,6 +447,9 @@ void PlaylistStore::saveSettings(const AppSettings& s) const {
     o["eq_preset"] = QString::fromStdString(s.eq_preset);
     o["output_device"] = QString::fromStdString(s.output_device);
     o["output_label"] = QString::fromStdString(s.output_label);
+    o["lyrics_show_romaji"] = s.lyrics_show_romaji;
+    o["lyrics_show_th"] = s.lyrics_show_th;
+    o["lyrics_show_en"] = s.lyrics_show_en;
     QJsonArray bands;
     for (double g : s.eq_bands) bands.append(g);
     o["eq_bands"] = bands;

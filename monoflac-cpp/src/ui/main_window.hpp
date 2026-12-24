@@ -52,6 +52,8 @@ private:
     void updateLyricsToggleUi(bool visible);
     void updatePlayModeUi();
     void updateShuffleUi();
+    void toggleDragSelectMode();
+    void updateDragSelectUi();
     void updateDacButtonUi(bool is_dac);
     void setNowPlayingText(const QString& text, bool is_error = false);
     void refreshNowPlayingElide();
@@ -64,8 +66,11 @@ private:
 
     bool playTrackAtIndex(int index, const std::string& playlist_name = "");
     void insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play);
+    void selectAllTracks();
+    void copySelectedTracksToClipboard();
     void pasteFromClipboard(int insert_row = -1);
     void moveTrackInActivePlaylist(int from_row, int to_row);
+    void moveTracksInActivePlaylist(const QList<int>& rows, int insert_row);
     void removeSelectedTrack();
     void togglePlayPause();
     void stopPlayback();
@@ -94,8 +99,14 @@ private:
     bool is_seeking_ = false;
     double pre_mute_vol_ = 0.5;
     bool syncing_tabs_ = false;
+    bool drag_select_mode_ = false;
+    bool lyrics_show_romaji_ = true;
+    bool lyrics_show_th_ = true;
+    bool lyrics_show_en_ = false;
+    std::vector<int> saved_splitter_sizes_;
 
     QTimer* clock_timer_ = nullptr;
+    QTimer* copy_feedback_timer_ = nullptr;
 
     // Top bar
     QPushButton* btn_prev_ = nullptr;
@@ -113,11 +124,13 @@ private:
     QPushButton* btn_about_ = nullptr;
 
     // Tab bar row
+    QWidget* tab_bar_row_ = nullptr;
     QTabBar* tab_bar_ = nullptr;
     QPushButton* btn_add_pl_ = nullptr;
     QPushButton* btn_del_pl_ = nullptr;
     QPushButton* btn_move_up_ = nullptr;
     QPushButton* btn_move_down_ = nullptr;
+    QPushButton* btn_drag_select_ = nullptr;
     QPushButton* btn_play_mode_ = nullptr;
     QPushButton* btn_shuffle_ = nullptr;
 

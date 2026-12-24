@@ -2,9 +2,13 @@
 
 #include <algorithm>
 
+#include <QApplication>
 #include <QFont>
+#include <QItemSelection>
+#include <QItemSelectionModel>
 #include <QMimeData>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPen>
 #include <QPointF>
 #include <QRectF>
@@ -18,6 +22,10 @@
 #include "ui/theme.hpp"
 
 namespace monoflac {
+
+namespace {
+constexpr const char* kMonoFlacRowsMime = "application/x-monoflac-rows";
+}  // namespace
 
 ClickSeekSlider::ClickSeekSlider(Qt::Orientation orientation, QWidget* parent)
     : QSlider(orientation, parent) {
@@ -88,6 +96,8 @@ PlaylistTableWidget::PlaylistTableWidget(QWidget* parent) : QTableWidget(0, 4, p
     viewport()->setAcceptDrops(true);
     setMouseTracking(true);
     viewport()->setMouseTracking(true);
+    setSelectionBehavior(QAbstractItemView::SelectRows);
+    setSelectionMode(QAbstractItemView::ExtendedSelection);
     setDropIndicatorShown(false);  // We paint our own crisp luminous insertion bar
     setDragDropOverwriteMode(false);
     setDragDropMode(QAbstractItemView::DragDrop);
@@ -102,9 +112,28 @@ PlaylistTableWidget::PlaylistTableWidget(QWidget* parent) : QTableWidget(0, 4, p
         }
     });
 
+    autoscroll_timer_ = new QTimer(this);
+    autoscroll_timer_->setInterval(30);
+    connect(autoscroll_timer_, &QTimer::timeout, this, &PlaylistTableWidget::onDragSelectAutoScroll);
+
     if (auto* sb = verticalScrollBar()) {
         connect(sb, &QScrollBar::valueChanged, this, [this]() { cancelHover(); });
     }
+}
+
+std::vector<int> PlaylistTableWidget::selectedRowIndices() const {
+    std::vector<int> rows;
+    if (!selectionModel()) return rows;
+    const QModelIndexList sel = selectionModel()->selectedRows();
+    rows.reserve(static_cast<size_t>(sel.size()));
+    for (const QModelIndex& idx : sel) {
+        if (idx.row() >= 0 && idx.row() < rowCount()) {
+            rows.push_back(idx.row());
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
 }
 
 bool PlaylistTableWidget::viewportEvent(QEvent* event) {
@@ -123,14 +152,171 @@ void PlaylistTableWidget::cancelHover() {
     }
 }
 
+void PlaylistTableWidget::setDragSelectEnabled(bool enabled) {
+    if (drag_select_enabled_ == enabled) return;
+    drag_select_enabled_ = enabled;
+    if (!drag_select_enabled_) {
+        if (autoscroll_timer_) autoscroll_timer_->stop();
+        drag_select_active_ = false;
+        drag_moved_ = false;
+        drag_anchor_below_end_ = false;
+        viewport()->update();
+    }
+}
+
+void PlaylistTableWidget::updateDragSelection(const QPoint& vp_pos) {
+    const int count = rowCount();
+    if (count <= 0 || !selectionModel() || drag_anchor_row_ < 0) return;
+
+    int cur_row = indexAt(vp_pos).row();
+    if (cur_row < 0) {
+        cur_row = (vp_pos.y() <= 0) ? 0 : (count - 1);
+    }
+    const int lo = std::clamp(std::min(drag_anchor_row_, cur_row), 0, count - 1);
+    const int hi = std::clamp(std::max(drag_anchor_row_, cur_row), 0, count - 1);
+
+    QItemSelection sel(model()->index(lo, 0), model()->index(hi, columnCount() - 1));
+    selectionModel()->select(sel, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    selectionModel()->setCurrentIndex(model()->index(cur_row, 0), QItemSelectionModel::NoUpdate);
+}
+
+void PlaylistTableWidget::onDragSelectAutoScroll() {
+    if (!drag_select_active_) {
+        autoscroll_timer_->stop();
+        return;
+    }
+    auto* sb = verticalScrollBar();
+    if (!sb) return;
+
+    constexpr int kMargin = 24;
+    int step = 0;
+    if (drag_current_vp_.y() < kMargin) {
+        step = -1;
+    } else if (drag_current_vp_.y() > viewport()->height() - kMargin) {
+        step = 1;
+    }
+
+    if (step != 0) {
+        sb->setValue(sb->value() + step);
+        updateDragSelection(drag_current_vp_);
+        viewport()->update();
+    } else {
+        autoscroll_timer_->stop();
+    }
+}
+
+void PlaylistTableWidget::mousePressEvent(QMouseEvent* event) {
+    cancelHover();
+
+    if (event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier) {
+        const QPoint vp_pos = event->position().toPoint();
+        const QModelIndex idx = indexAt(vp_pos);
+        const int row = idx.row();
+
+        setFocus();
+        drag_origin_vp_ = vp_pos;
+        drag_current_vp_ = vp_pos;
+        drag_moved_ = false;
+
+        if (!drag_select_enabled_) {
+            // Default mode: normal drag immediately reorders / drags out to Audacious
+            drag_select_active_ = false;
+            if (row >= 0) {
+                const bool already_selected = selectionModel() &&
+                                              selectionModel()->isRowSelected(row, QModelIndex());
+                if (!already_selected) {
+                    selectRow(row);
+                    setCurrentCell(row, idx.column(), QItemSelectionModel::NoUpdate);
+                }
+                pending_item_drag_ = true;
+                pending_click_row_ = row;
+            } else {
+                pending_item_drag_ = false;
+                pending_click_row_ = -1;
+                clearSelection();
+            }
+            event->accept();
+            return;
+        }
+
+        // Drag-Select mode ON (Ctrl+B / Select button)
+        const bool already_selected = (row >= 0) && selectionModel() &&
+                                      selectionModel()->isRowSelected(row, QModelIndex());
+        if (row >= 0 && (already_selected || idx.column() == 0)) {
+            if (!already_selected) {
+                selectRow(row);
+                setCurrentCell(row, 0, QItemSelectionModel::NoUpdate);
+            }
+            pending_item_drag_ = true;
+            pending_click_row_ = row;
+            drag_select_active_ = false;
+            event->accept();
+            return;
+        }
+
+        pending_item_drag_ = false;
+        pending_click_row_ = -1;
+        if (rowCount() > 0) {
+            drag_select_active_ = true;
+            if (row >= 0) {
+                drag_anchor_row_ = row;
+                drag_anchor_below_end_ = false;
+                selectRow(row);
+                setCurrentCell(row, idx.column(), QItemSelectionModel::NoUpdate);
+            } else {
+                drag_anchor_row_ = (vp_pos.y() <= 0) ? 0 : (rowCount() - 1);
+                drag_anchor_below_end_ = (vp_pos.y() > 0);
+                clearSelection();
+            }
+        } else {
+            drag_select_active_ = false;
+            clearSelection();
+        }
+        event->accept();
+        return;
+    }
+
+    QTableWidget::mousePressEvent(event);
+}
+
 void PlaylistTableWidget::mouseMoveEvent(QMouseEvent* event) {
+    const QPoint vp_pos = event->position().toPoint();
+
+    if (pending_item_drag_ && (event->buttons() & Qt::LeftButton)) {
+        if ((vp_pos - drag_origin_vp_).manhattanLength() >= QApplication::startDragDistance()) {
+            pending_item_drag_ = false;
+            pending_click_row_ = -1;
+            startDrag(Qt::CopyAction);
+        }
+        event->accept();
+        return;
+    }
+
+    if (drag_select_active_ && (event->buttons() & Qt::LeftButton)) {
+        drag_current_vp_ = vp_pos;
+        if (!drag_moved_ && (drag_current_vp_ - drag_origin_vp_).manhattanLength() >= 4) {
+            drag_moved_ = true;
+        }
+        if (drag_moved_) {
+            updateDragSelection(drag_current_vp_);
+            constexpr int kMargin = 24;
+            if (drag_current_vp_.y() < kMargin || drag_current_vp_.y() > viewport()->height() - kMargin) {
+                if (!autoscroll_timer_->isActive()) autoscroll_timer_->start();
+            } else if (autoscroll_timer_->isActive()) {
+                autoscroll_timer_->stop();
+            }
+            viewport()->update();
+        }
+        event->accept();
+        return;
+    }
+
     if (event->buttons() != Qt::NoButton) {
         cancelHover();
         QTableWidget::mouseMoveEvent(event);
         return;
     }
 
-    QPoint vp_pos = event->position().toPoint();
     int row = indexAt(vp_pos).row();
     if (row < 0 || row >= rowCount()) {
         cancelHover();
@@ -146,9 +332,56 @@ void PlaylistTableWidget::mouseMoveEvent(QMouseEvent* event) {
     QTableWidget::mouseMoveEvent(event);
 }
 
-void PlaylistTableWidget::mousePressEvent(QMouseEvent* event) {
+void PlaylistTableWidget::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        if (pending_item_drag_) {
+            const int row = pending_click_row_;
+            pending_item_drag_ = false;
+            pending_click_row_ = -1;
+            if (row >= 0 && row < rowCount()) {
+                selectRow(row);
+                setCurrentCell(row, 0, QItemSelectionModel::NoUpdate);
+            }
+            event->accept();
+            return;
+        }
+        if (drag_select_active_) {
+            autoscroll_timer_->stop();
+            drag_select_active_ = false;
+            drag_anchor_below_end_ = false;
+            drag_moved_ = false;
+            viewport()->update();
+            event->accept();
+            return;
+        }
+    }
+    QTableWidget::mouseReleaseEvent(event);
+}
+
+void PlaylistTableWidget::mouseDoubleClickEvent(QMouseEvent* event) {
     cancelHover();
-    QTableWidget::mousePressEvent(event);
+    pending_item_drag_ = false;
+    pending_click_row_ = -1;
+    drag_select_active_ = false;
+    drag_moved_ = false;
+    if (autoscroll_timer_) autoscroll_timer_->stop();
+
+    if (event->button() == Qt::LeftButton) {
+        if (drag_select_enabled_) {
+            event->accept();
+            return;
+        }
+        const QModelIndex idx = indexAt(event->position().toPoint());
+        if (idx.isValid()) {
+            selectRow(idx.row());
+            setCurrentCell(idx.row(), idx.column(), QItemSelectionModel::NoUpdate);
+            emit cellDoubleClicked(idx.row(), idx.column());
+        }
+        event->accept();
+        return;
+    }
+
+    QTableWidget::mouseDoubleClickEvent(event);
 }
 
 void PlaylistTableWidget::leaveEvent(QEvent* event) {
@@ -159,6 +392,53 @@ void PlaylistTableWidget::leaveEvent(QEvent* event) {
 void PlaylistTableWidget::wheelEvent(QWheelEvent* event) {
     cancelHover();
     QTableWidget::wheelEvent(event);
+}
+
+QMimeData* PlaylistTableWidget::mimeData(const QList<QTableWidgetItem*>& items) const {
+    std::vector<int> rows;
+    for (const QTableWidgetItem* it : items) {
+        if (it && it->row() >= 0 && it->row() < rowCount()) {
+            rows.push_back(it->row());
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    if (rows.empty()) {
+        rows = selectedRowIndices();
+    }
+    if (rows.empty()) return nullptr;
+
+    auto* mime = new QMimeData();
+    QList<QUrl> urls;
+    QStringList gnome_lines;
+    gnome_lines.append(QStringLiteral("copy"));
+    QStringList plain_paths;
+    QStringList row_strs;
+
+    for (int r : rows) {
+        row_strs.append(QString::number(r));
+        if (auto* cell = item(r, 0)) {
+            const QString path = cell->data(kTrackPathRole).toString();
+            if (!path.isEmpty()) {
+                QUrl u = QUrl::fromLocalFile(path);
+                urls.append(u);
+                gnome_lines.append(QString::fromUtf8(u.toEncoded()));
+                plain_paths.append(path);
+            }
+        }
+    }
+
+    if (!urls.isEmpty()) {
+        mime->setUrls(urls);
+        mime->setData(QStringLiteral("x-special/gnome-copied-files"), gnome_lines.join(QLatin1Char('\n')).toUtf8());
+        mime->setText(plain_paths.join(QLatin1Char('\n')));
+    }
+    mime->setData(QLatin1String(kMonoFlacRowsMime), row_strs.join(QLatin1Char(',')).toLatin1());
+    return mime;
+}
+
+Qt::DropActions PlaylistTableWidget::supportedDropActions() const {
+    return Qt::CopyAction | Qt::MoveAction;
 }
 
 int PlaylistTableWidget::computeInsertRowForPos(const QPoint& pos) const {
@@ -185,7 +465,8 @@ void PlaylistTableWidget::paintEvent(QPaintEvent* event) {
 
     const bool is_empty = (rowCount() == 0);
     const bool has_drop = (drop_insert_row_ >= 0);
-    if (!is_empty && !has_drop) return;
+    const bool has_rubber = drag_select_active_ && drag_moved_;
+    if (!is_empty && !has_drop && !has_rubber) return;
 
     QPainter p(viewport());
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -237,6 +518,29 @@ void PlaylistTableWidget::paintEvent(QPaintEvent* event) {
             const QRectF hint_rect(text_margin, title_rect.bottom() + 4.0, text_w, kHintHeight);
             p.drawText(hint_rect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
                        QStringLiteral("Drop FLAC/audio files here or click Files"));
+        }
+    }
+
+    if (has_rubber) {
+        int anchor_y = drag_origin_vp_.y();
+        if (!drag_anchor_below_end_ && drag_anchor_row_ >= 0 && drag_anchor_row_ < rowCount()) {
+            const QRect ar = visualRect(model()->index(drag_anchor_row_, 0));
+            if (ar.isValid()) {
+                anchor_y = ar.center().y();
+            } else {
+                const int cur_top = rowAt(0);
+                anchor_y = (cur_top >= 0 && drag_anchor_row_ < cur_top) ? 0 : viewport()->height();
+            }
+        }
+        const QPoint p1(drag_origin_vp_.x(), anchor_y);
+        const QRect rb = QRect(p1, drag_current_vp_).normalized().intersected(viewport()->rect().adjusted(1, 1, -2, -2));
+        if (rb.width() >= 2 && rb.height() >= 2) {
+            QPainterPath path;
+            path.addRoundedRect(QRectF(rb), 3.0, 3.0);
+            p.fillPath(path, QColor(56, 189, 248, 24));
+            p.setPen(QPen(QColor(56, 189, 248, 140), 1.0));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
         }
     }
 
@@ -326,6 +630,45 @@ void PlaylistTableWidget::dropEvent(QDropEvent* event) {
     const int insert_row = computeInsertRowForPos(event->position().toPoint());
     clearDropIndicator();
 
+    // Check internal reorder FIRST because internal mimeData() also includes text/uri-list
+    // so tracks can be dragged directly out to Audacious and file managers.
+    if (event->source() == this) {
+        QList<int> moved_rows;
+        if (event->mimeData()->hasFormat(QLatin1String(kMonoFlacRowsMime))) {
+            const QByteArray raw = event->mimeData()->data(QLatin1String(kMonoFlacRowsMime));
+            for (const QByteArray& part : raw.split(',')) {
+                bool ok = false;
+                int r = part.toInt(&ok);
+                if (ok && r >= 0 && r < rowCount()) {
+                    moved_rows.append(r);
+                }
+            }
+        }
+        if (moved_rows.isEmpty()) {
+            for (int r : selectedRowIndices()) moved_rows.append(r);
+        }
+        if (moved_rows.isEmpty() && currentRow() >= 0) {
+            moved_rows.append(currentRow());
+        }
+
+        if (!moved_rows.isEmpty()) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            if (moved_rows.size() == 1) {
+                int from_row = moved_rows.front();
+                int to_row = PlaylistStore::computeInternalMoveTarget(from_row, insert_row, rowCount());
+                if (from_row != to_row) {
+                    emit rowMoved(from_row, to_row);
+                }
+            } else {
+                emit rowsMoved(moved_rows, insert_row);
+            }
+        } else {
+            event->ignore();
+        }
+        return;
+    }
+
     if (event->mimeData()->hasUrls()) {
         QStringList paths;
         for (const QUrl& url : event->mimeData()->urls()) {
@@ -337,19 +680,6 @@ void PlaylistTableWidget::dropEvent(QDropEvent* event) {
         event->accept();
         if (!paths.isEmpty()) {
             emit filesDroppedAt(paths, insert_row);
-        }
-        return;
-    }
-
-    if (event->source() == this) {
-        int from_row = currentRow();
-        int to_row = PlaylistStore::computeInternalMoveTarget(from_row, insert_row, rowCount());
-        if (from_row >= 0 && to_row >= 0 && from_row != to_row && to_row < rowCount()) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
-            emit rowMoved(from_row, to_row);
-        } else {
-            event->ignore();
         }
         return;
     }

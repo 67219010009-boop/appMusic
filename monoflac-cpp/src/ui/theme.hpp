@@ -842,6 +842,61 @@ QLabel#modeBadge[active="true"] {
     font-weight: 600;
 }
 
+QPushButton#lyricChip {
+    background-color: #151924;
+    color: #8A96AB;
+    border: 1px solid #293042;
+    border-radius: 4px;
+    padding: 0px 7px;
+    min-height: 22px;
+    max-height: 22px;
+    font-family: "JetBrains Mono", "Fira Code", "Cascadia Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+}
+
+QPushButton#lyricChip:hover {
+    background-color: #22283A;
+    border-color: #3A445E;
+    color: #F1F5F9;
+}
+
+QPushButton#lyricChip[active="true"] {
+    background-color: #162A3A;
+    color: #7DD3FC;
+    border: 1px solid #2B5B78;
+}
+
+QPushButton#lyricChip[active="true"]:hover {
+    background-color: #1B364B;
+    border-color: #38BDF8;
+    color: #E0F2FE;
+}
+
+QPushButton#lyricExpandBtn {
+    background-color: transparent;
+    color: #8A96AB;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 0px;
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
+}
+
+QPushButton#lyricExpandBtn:hover {
+    background-color: #22283A;
+    border-color: #293042;
+    color: #F1F5F9;
+}
+
+QPushButton#lyricExpandBtn[active="true"] {
+    background-color: #162A3A;
+    border-color: #2B5B78;
+    color: #7DD3FC;
+}
+
 QLabel#sectionHeader {
     font-size: 11px;
     font-weight: 700;

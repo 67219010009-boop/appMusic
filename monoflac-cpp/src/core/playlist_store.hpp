@@ -18,6 +18,9 @@ struct AppSettings {
     std::string eq_preset = "Flat";
     std::string output_device = "default";
     std::string output_label = "Auto";
+    bool lyrics_show_romaji = true;
+    bool lyrics_show_th = true;
+    bool lyrics_show_en = false;
 };
 
 class PlaylistStore {
@@ -38,8 +41,13 @@ public:
     int insertPathsAt(const std::string& playlist_name, int insert_row, const std::vector<std::string>& paths);
     int insertTracksAt(const std::string& playlist_name, int insert_row, const std::vector<TrackInfo>& new_tracks);
     bool removeTrack(const std::string& playlist_name, int index);
+    int removeTracks(const std::string& playlist_name, const std::vector<int>& rows);
     bool moveTrack(const std::string& playlist_name, int src, int dst);
+    bool moveTracks(const std::string& playlist_name, const std::vector<int>& rows,
+                    int insert_row, std::vector<int>* out_new_rows = nullptr);
     static int remapIndexAfterMove(int active_idx, int src, int dst);
+    static int remapIndexAfterMultiMove(int active_idx, const std::vector<int>& moved_rows, int insert_row);
+    static int remapIndexAfterMultiRemove(int active_idx, const std::vector<int>& removed_rows);
     static int remapIndexAfterInsert(int active_idx, int insert_row, int count);
     static int computeDropInsertRow(int hover_row, int hover_y, int row_top, int row_height, int row_count);
     static int computeInternalMoveTarget(int from_row, int insert_row, int row_count);

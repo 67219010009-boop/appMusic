@@ -1,5 +1,15 @@
 CXX := g++
-MOC := /usr/lib/qt6/moc
+MOC ?= $(shell \
+	for p in \
+		"$$(pkg-config --variable=libexecdir Qt6Core 2>/dev/null)/moc" \
+		/usr/lib/qt6/moc \
+		/usr/lib/qt6/libexec/moc \
+		/usr/lib64/qt6/libexec/moc \
+		/usr/libexec/qt6/moc \
+		"$$(command -v moc-qt6 2>/dev/null)" \
+		"$$(command -v moc 2>/dev/null)"; do \
+		if [ -n "$$p" ] && [ -x "$$p" ]; then echo "$$p"; break; fi; \
+	done)
 
 PKGS := Qt6Widgets Qt6DBus libavformat libavcodec libswresample libavutil alsa
 CORE_PKGS := Qt6Core libavformat libavcodec libswresample libavutil alsa

@@ -8,21 +8,27 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QCryptographicHash>
 #include <QDialog>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileDialog>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelection>
+#include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QShortcut>
 #include <QSizePolicy>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -42,6 +48,63 @@ QFrame* makeVDivider(QWidget* parent) {
     f->setFrameShape(QFrame::NoFrame);
     f->setFixedWidth(1);
     return f;
+}
+
+QString writeMprisCoverArtUrl(const std::string& audio_path) {
+    if (audio_path.empty()) return {};
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto fsize = fs::is_regular_file(audio_path, ec) ? fs::file_size(audio_path, ec) : 0;
+    if (ec) fsize = 0;
+
+    QByteArray key_input = QByteArray::fromStdString(audio_path) + ':' + QByteArray::number(static_cast<qulonglong>(fsize));
+    QString hash = QString::fromLatin1(
+        QCryptographicHash::hash(key_input, QCryptographicHash::Sha256).toHex().left(20));
+
+    QString cache_root = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+    if (cache_root.isEmpty()) cache_root = QDir::tempPath();
+    QDir cache_dir(cache_root + QStringLiteral("/monoflac/mpris_art"));
+    if (!cache_dir.exists() && !cache_dir.mkpath(QStringLiteral("."))) {
+        return {};
+    }
+
+    static const char* kExts[] = {".jpg", ".png", ".webp", ".gif"};
+    for (const char* ext : kExts) {
+        QString candidate = cache_dir.filePath(hash + QLatin1String(ext));
+        if (QFile::exists(candidate)) {
+            return QUrl::fromLocalFile(candidate).toString();
+        }
+    }
+
+    auto bytes = extractCoverArtBytes(audio_path);
+    if (bytes.empty()) return {};
+
+    QString ext = QStringLiteral(".jpg");
+    if (bytes.size() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+        ext = QStringLiteral(".png");
+    } else if (bytes.size() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+               bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+        ext = QStringLiteral(".webp");
+    } else if (bytes.size() >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F') {
+        ext = QStringLiteral(".gif");
+    }
+
+    QString final_path = cache_dir.filePath(hash + ext);
+    QString tmp_path = final_path + QStringLiteral(".tmp");
+    QFile out(tmp_path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+    qint64 written = out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
+    out.close();
+    if (written != static_cast<qint64>(bytes.size())) {
+        QFile::remove(tmp_path);
+        return {};
+    }
+    QFile::remove(final_path);
+    if (!QFile::rename(tmp_path, final_path)) {
+        QFile::remove(tmp_path);
+        return {};
+    }
+    return QUrl::fromLocalFile(final_path).toString();
 }
 
 QFrame* makeHDivider(QWidget* parent) {
@@ -67,6 +130,18 @@ void configureBarButton(QPushButton* btn, const char* variant = nullptr) {
     }
 }
 
+QString playModeToMprisLoop(int mode) {
+    if (mode == 0) return QStringLiteral("None");
+    if (mode == 2) return QStringLiteral("Track");
+    return QStringLiteral("Playlist");
+}
+
+int mprisLoopToPlayMode(const QString& status) {
+    if (status == QStringLiteral("None")) return 0;
+    if (status == QStringLiteral("Track")) return 2;
+    return 1;
+}
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -77,12 +152,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 
     playing_playlist_ = store_.activePlaylistName();
 
-    // Restore saved volume, EQ & output device
+    // Restore saved volume, EQ, output device & lyrics subtitle prefs
     AppSettings settings = store_.loadSettings();
     pre_mute_vol_ = settings.volume > 0.0 ? settings.volume : 0.5;
     output_label_ = settings.output_label.empty() ? "Auto" : settings.output_label;
     output_is_dac_ = (settings.output_device != "default" && !settings.output_device.empty()) ||
                      (output_label_.find("DAC") != std::string::npos);
+    lyrics_show_romaji_ = settings.lyrics_show_romaji;
+    lyrics_show_th_ = settings.lyrics_show_th;
+    lyrics_show_en_ = settings.lyrics_show_en;
 
     engine_.setVolume(settings.volume);
     engine_.setOutputDevice(settings.output_device);
@@ -102,6 +180,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     updateVolumeUi(initial_vol);
     updatePlayPauseUi(PlaybackState::Stopped);
     eq_panel_->setState(settings.eq_enabled, settings.eq_preamp, settings.eq_bands, settings.eq_preset);
+    if (lyrics_view_) {
+        lyrics_view_->setSubtitlePrefs(lyrics_show_romaji_, lyrics_show_th_, lyrics_show_en_);
+    }
 
     refreshPlaylistTabs();
     loadActivePlaylistTable();
@@ -126,12 +207,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             updatePlayPauseUi(st);
             if (st == PlaybackState::Playing) {
                 if (!clock_timer_->isActive()) clock_timer_->start();
+                if (lyrics_view_) lyrics_view_->setPlaybackClock(engine_.position(), true);
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
             } else if (st == PlaybackState::Paused) {
                 clock_timer_->stop();
+                if (lyrics_view_) lyrics_view_->setPlaybackClock(engine_.position(), false);
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Paused"));
             } else {
                 clock_timer_->stop();
+                if (lyrics_view_) lyrics_view_->setPlaybackClock(0.0, false);
                 if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Stopped"));
             }
         }, Qt::QueuedConnection);
@@ -166,18 +250,55 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(mpris_, &MprisService::stopRequested, this, &MainWindow::stopPlayback);
     connect(mpris_, &MprisService::nextRequested, this, [this]() { playNext(false); });
     connect(mpris_, &MprisService::previousRequested, this, &MainWindow::playPrevious);
+    mpris_->setPositionProvider([this]() { return engine_.position(); });
     connect(mpris_, &MprisService::seekRequested, this, &MainWindow::seekRelative);
+    connect(mpris_, &MprisService::setPositionRequested, this, [this](double pos_sec) {
+        double dur = effectiveDuration();
+        if (engine_.state() == PlaybackState::Stopped || dur <= 0.0) return;
+        seekToFraction(std::clamp(pos_sec / dur, 0.0, 1.0));
+    });
     connect(mpris_, &MprisService::raiseRequested, this, [this]() {
         showNormal();
         raise();
         activateWindow();
     });
+    connect(mpris_, &MprisService::volumeChangeRequested, this, [this](double vol) {
+        int pct = std::clamp(static_cast<int>(std::llround(vol * 100.0)), 0, 100);
+        if (pct > 0) pre_mute_vol_ = pct / 100.0;
+        if (pct != vol_slider_->value()) {
+            vol_slider_->setValue(pct);
+        }
+        saveAllSettings();
+    });
+    connect(mpris_, &MprisService::loopStatusChangeRequested, this, [this](const QString& status) {
+        int next_mode = mprisLoopToPlayMode(status);
+        if (next_mode != play_mode_) {
+            play_mode_ = next_mode;
+            updatePlayModeUi();
+        }
+        mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
+    });
+    connect(mpris_, &MprisService::shuffleChangeRequested, this, [this](bool enabled) {
+        if (enabled != shuffle_mode_) {
+            shuffle_mode_ = enabled;
+            updateShuffleUi();
+        }
+        mpris_->updateShuffle(shuffle_mode_);
+    });
     connect(mpris_, &MprisService::quitRequested, this, &QWidget::close);
     mpris_->start();
+    mpris_->updateVolume(vol_slider_->value() / 100.0);
+    mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
+    mpris_->updateShuffle(shuffle_mode_);
 
     clock_timer_ = new QTimer(this);
     clock_timer_->setInterval(100);
     connect(clock_timer_, &QTimer::timeout, this, &MainWindow::onClockTick);
+
+    copy_feedback_timer_ = new QTimer(this);
+    copy_feedback_timer_->setSingleShot(true);
+    copy_feedback_timer_->setInterval(2200);
+    connect(copy_feedback_timer_, &QTimer::timeout, this, &MainWindow::updateTrackCountLabel);
 }
 
 MainWindow::~MainWindow() {
@@ -294,6 +415,7 @@ void MainWindow::buildUi() {
     connect(vol_slider_, &QSlider::valueChanged, this, [this](int val) {
         engine_.setVolume(val / 100.0);
         updateVolumeUi(val);
+        if (mpris_) mpris_->updateVolume(val / 100.0);
     });
     connect(vol_slider_, &ClickSeekSlider::seekCommitted, this, [this](int) {
         saveAllSettings();
@@ -326,6 +448,18 @@ void MainWindow::buildUi() {
     btn_lrc_toggle_->setToolTip(QStringLiteral("Show / Hide Synced Lyrics"));
     connect(btn_lrc_toggle_, &QPushButton::clicked, this, [this]() {
         bool vis = !lyrics_view_->isVisible();
+        if (!vis && lyrics_view_->isExpanded()) {
+            lyrics_view_->setExpanded(false);
+            if (tab_bar_row_) tab_bar_row_->setVisible(true);
+            if (table_) table_->setVisible(true);
+            if (!saved_splitter_sizes_.empty()) {
+                QList<int> sizes;
+                for (int s : saved_splitter_sizes_) sizes.append(s);
+                splitter_->setSizes(sizes);
+            } else {
+                splitter_->setSizes({700, 340});
+            }
+        }
         lyrics_view_->setVisible(vis);
         updateLyricsToggleUi(vis);
     });
@@ -348,8 +482,9 @@ void MainWindow::buildUi() {
     // -------------------------------------------------------------------------
     // 2. Playlist Tab Strip & Track Toolbar
     // -------------------------------------------------------------------------
-    auto* tab_row = new QWidget(central);
-    tab_row->setObjectName(QStringLiteral("tabBarRow"));
+    tab_bar_row_ = new QWidget(central);
+    tab_bar_row_->setObjectName(QStringLiteral("tabBarRow"));
+    auto* tab_row = tab_bar_row_;
     auto* tab_layout = new QHBoxLayout(tab_row);
     tab_layout->setContentsMargins(10, 6, 12, 0);
     tab_layout->setSpacing(6);
@@ -422,6 +557,12 @@ void MainWindow::buildUi() {
     });
     actions_layout->addWidget(btn_move_down_);
 
+    btn_drag_select_ = new QPushButton(QStringLiteral("Select"), tab_row);
+    configureBarButton(btn_drag_select_);
+    btn_drag_select_->setIconSize(QSize(14, 14));
+    connect(btn_drag_select_, &QPushButton::clicked, this, &MainWindow::toggleDragSelectMode);
+    actions_layout->addWidget(btn_drag_select_);
+
     actions_layout->addWidget(makeVDivider(tab_row));
 
     auto* btn_add_files = new QPushButton(QStringLiteral("Files"), tab_row);
@@ -462,6 +603,7 @@ void MainWindow::buildUi() {
     connect(btn_play_mode_, &QPushButton::clicked, this, [this]() {
         play_mode_ = (play_mode_ + 1) % 3;
         updatePlayModeUi();
+        if (mpris_) mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
     });
     actions_layout->addWidget(btn_play_mode_);
 
@@ -472,6 +614,7 @@ void MainWindow::buildUi() {
     connect(btn_shuffle_, &QPushButton::clicked, this, [this]() {
         shuffle_mode_ = !shuffle_mode_;
         updateShuffleUi();
+        if (mpris_) mpris_->updateShuffle(shuffle_mode_);
     });
     actions_layout->addWidget(btn_shuffle_);
 
@@ -479,6 +622,7 @@ void MainWindow::buildUi() {
 
     updatePlayModeUi();
     updateShuffleUi();
+    updateDragSelectUi();
     root->addWidget(tab_row);
 
     // -------------------------------------------------------------------------
@@ -498,7 +642,7 @@ void MainWindow::buildUi() {
     table_->setIconSize(QSize(14, 14));
     table_->setAlternatingRowColors(true);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setShowGrid(false);
     table_->horizontalHeader()->setStretchLastSection(false);
@@ -515,6 +659,9 @@ void MainWindow::buildUi() {
     });
     connect(table_, &QTableWidget::itemSelectionChanged, this, [this]() {
         updateTrackActionStates();
+        if (!copy_feedback_timer_ || !copy_feedback_timer_->isActive()) {
+            updateTrackCountLabel();
+        }
     });
     connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         table_->cancelHover();
@@ -522,6 +669,7 @@ void MainWindow::buildUi() {
         playTrackAtIndex(row, store_.activePlaylistName());
     });
     connect(table_, &PlaylistTableWidget::rowMoved, this, &MainWindow::moveTrackInActivePlaylist);
+    connect(table_, &PlaylistTableWidget::rowsMoved, this, &MainWindow::moveTracksInActivePlaylist);
     connect(table_, &PlaylistTableWidget::filesDroppedAt, this, [this](const QStringList& paths, int insert_row) {
         std::vector<std::string> vec;
         for (const auto& p : paths) vec.push_back(p.toStdString());
@@ -570,7 +718,35 @@ void MainWindow::buildUi() {
         QMenu menu(this);
         int clicked_row = table_->indexAt(pos).row();
         if (clicked_row >= 0) {
-            table_->selectRow(clicked_row);
+            const bool already_sel = table_->selectionModel() &&
+                                     table_->selectionModel()->isRowSelected(clicked_row, QModelIndex());
+            if (!already_sel) {
+                table_->selectRow(clicked_row);
+                table_->setCurrentCell(clicked_row, 0, QItemSelectionModel::NoUpdate);
+            }
+        }
+        const auto selected_rows = table_->selectedRowIndices();
+        const int sel_count = static_cast<int>(selected_rows.size());
+
+        if (sel_count > 0) {
+            QString copy_label = (sel_count == 1)
+                ? QStringLiteral("Copy Track (Ctrl+C)")
+                : QStringLiteral("Copy %1 Tracks (Ctrl+C)").arg(sel_count);
+            QAction* act_copy = menu.addAction(
+                icons::icon(IconId::Clipboard, theme::textSecondary(), 14),
+                copy_label);
+            connect(act_copy, &QAction::triggered, this, &MainWindow::copySelectedTracksToClipboard);
+        }
+        if (table_->rowCount() > 0) {
+            QAction* act_sel_all = menu.addAction(
+                icons::icon(IconId::Check, theme::textSecondary(), 14),
+                QStringLiteral("Select All (Ctrl+A)"));
+            connect(act_sel_all, &QAction::triggered, this, &MainWindow::selectAllTracks);
+        }
+        if (sel_count > 0 || table_->rowCount() > 0) {
+            menu.addSeparator();
+        }
+        if (clicked_row >= 0) {
             QAction* act_paste_before = menu.addAction(
                 icons::icon(IconId::Clipboard, theme::textSecondary(), 14),
                 QStringLiteral("Paste Files Before Here"));
@@ -584,29 +760,32 @@ void MainWindow::buildUi() {
         connect(act_paste_end, &QAction::triggered, this, [this]() {
             pasteFromClipboard(-1);
         });
-        if (clicked_row >= 0) {
+        if (clicked_row >= 0 || sel_count > 0) {
             menu.addSeparator();
+            const bool single_move = (sel_count == 1);
+            const int move_row = single_move ? selected_rows.front() : clicked_row;
             QAction* act_up = menu.addAction(
                 icons::icon(IconId::ArrowUp, theme::textSecondary(), 14),
                 QStringLiteral("Move Up (Alt+Up)"));
-            act_up->setEnabled(clicked_row > 0);
-            connect(act_up, &QAction::triggered, this, [this, clicked_row]() {
-                moveTrackInActivePlaylist(clicked_row, clicked_row - 1);
+            act_up->setEnabled(single_move && move_row > 0);
+            connect(act_up, &QAction::triggered, this, [this, move_row]() {
+                moveTrackInActivePlaylist(move_row, move_row - 1);
             });
             QAction* act_down = menu.addAction(
                 icons::icon(IconId::ArrowDown, theme::textSecondary(), 14),
                 QStringLiteral("Move Down (Alt+Down)"));
-            act_down->setEnabled(clicked_row + 1 < table_->rowCount());
-            connect(act_down, &QAction::triggered, this, [this, clicked_row]() {
-                moveTrackInActivePlaylist(clicked_row, clicked_row + 1);
+            act_down->setEnabled(single_move && move_row >= 0 && move_row + 1 < table_->rowCount());
+            connect(act_down, &QAction::triggered, this, [this, move_row]() {
+                moveTrackInActivePlaylist(move_row, move_row + 1);
             });
             menu.addSeparator();
+            QString del_label = (sel_count > 1)
+                ? QStringLiteral("Remove %1 Tracks (Del)").arg(sel_count)
+                : QStringLiteral("Remove Track (Del)");
             QAction* act_del = menu.addAction(
                 icons::icon(IconId::Trash, theme::danger(), 14),
-                QStringLiteral("Remove Track (Del)"));
-            connect(act_del, &QAction::triggered, this, [this]() {
-                removeSelectedTrack();
-            });
+                del_label);
+            connect(act_del, &QAction::triggered, this, &MainWindow::removeSelectedTrack);
         }
         menu.exec(table_->viewport()->mapToGlobal(pos));
     });
@@ -625,7 +804,35 @@ void MainWindow::buildUi() {
         if (dur > 0.0) {
             seek_slider_->setValue(static_cast<int>(std::llround((target / dur) * 1000.0)));
         }
-        lyrics_view_->setActiveTime(target);
+        lyrics_view_->setPlaybackClock(target, engine_.isPlaying());
+    });
+    connect(lyrics_view_, &LyricsView::subtitlePrefsChanged, this, [this](bool ro, bool th, bool en) {
+        lyrics_show_romaji_ = ro;
+        lyrics_show_th_ = th;
+        lyrics_show_en_ = en;
+        saveAllSettings();
+    });
+    connect(lyrics_view_, &LyricsView::expandToggled, this, [this](bool expanded) {
+        if (table_) table_->cancelHover();
+        if (hover_card_) hover_card_->hideCard();
+        if (expanded) {
+            saved_splitter_sizes_.clear();
+            for (int s : splitter_->sizes()) saved_splitter_sizes_.push_back(s);
+            if (tab_bar_row_) tab_bar_row_->setVisible(false);
+            if (table_) table_->setVisible(false);
+            lyrics_view_->setVisible(true);
+            updateLyricsToggleUi(true);
+        } else {
+            if (tab_bar_row_) tab_bar_row_->setVisible(true);
+            if (table_) table_->setVisible(true);
+            if (!saved_splitter_sizes_.empty()) {
+                QList<int> sizes;
+                for (int s : saved_splitter_sizes_) sizes.append(s);
+                splitter_->setSizes(sizes);
+            } else {
+                splitter_->setSizes({700, 340});
+            }
+        }
     });
     splitter_->addWidget(lyrics_view_);
     splitter_->setSizes({700, 320});
@@ -720,6 +927,9 @@ void MainWindow::setupShortcuts() {
         if (row >= 0 && row + 1 < table_->rowCount()) moveTrackInActivePlaylist(row, row + 1);
     });
     bind(QKeySequence(Qt::Key_Delete), [this]() { removeSelectedTrack(); });
+    bind(QKeySequence(Qt::CTRL | Qt::Key_B), [this]() { toggleDragSelectMode(); });
+    bind(QKeySequence::SelectAll, [this]() { selectAllTracks(); });
+    bind(QKeySequence::Copy, [this]() { copySelectedTracksToClipboard(); });
     bind(QKeySequence::Paste, [this]() { pasteFromClipboard(-1); });
     bind(QKeySequence(Qt::Key_F1), [this]() { showAboutDialog(); });
 }
@@ -773,6 +983,7 @@ void MainWindow::loadActivePlaylistTable() {
         auto* num_item = new QTableWidgetItem(
             is_active ? QString() : QString::asprintf("%02d", i + 1));
         num_item->setTextAlignment(Qt::AlignCenter);
+        num_item->setData(kTrackPathRole, QString::fromStdString(t.path));
         if (!is_active) {
             num_item->setForeground(c_muted);
         }
@@ -815,18 +1026,30 @@ void MainWindow::loadActivePlaylistTable() {
 }
 
 void MainWindow::updateTrackCountLabel() {
-    size_t n = store_.tracks().size();
-    lbl_track_count_->setText(
-        QStringLiteral("%1 %2").arg(n).arg(n == 1 ? QStringLiteral("track") : QStringLiteral("tracks")));
+    if (!lbl_track_count_) return;
+    const size_t total = store_.tracks().size();
+    const size_t sel = table_ ? table_->selectedRowIndices().size() : 0;
+    if (sel > 1) {
+        lbl_track_count_->setText(
+            QStringLiteral("%1 selected / %2 %3")
+                .arg(sel)
+                .arg(total)
+                .arg(total == 1 ? QStringLiteral("track") : QStringLiteral("tracks")));
+    } else {
+        lbl_track_count_->setText(
+            QStringLiteral("%1 %2").arg(total).arg(total == 1 ? QStringLiteral("track") : QStringLiteral("tracks")));
+    }
 }
 
 void MainWindow::updateTrackActionStates() {
     if (!table_ || !btn_move_up_ || !btn_move_down_) return;
-    const int row = table_->currentRow();
+    const auto selected = table_->selectedRowIndices();
     const int count = table_->rowCount();
-    const bool has_selection = (row >= 0 && row < count);
-    btn_move_up_->setEnabled(has_selection && row > 0);
-    btn_move_down_->setEnabled(has_selection && row + 1 < count);
+    const bool single_selected = (selected.size() == 1);
+    const int row = single_selected ? selected.front() : table_->currentRow();
+    const bool has_single = single_selected && (row >= 0 && row < count);
+    btn_move_up_->setEnabled(has_single && row > 0);
+    btn_move_down_->setEnabled(has_single && row + 1 < count);
 }
 
 void MainWindow::updatePlayPauseUi(PlaybackState st) {
@@ -914,6 +1137,28 @@ void MainWindow::updateShuffleUi() {
         14));
 }
 
+void MainWindow::toggleDragSelectMode() {
+    drag_select_mode_ = !drag_select_mode_;
+    if (table_) {
+        table_->setDragSelectEnabled(drag_select_mode_);
+    }
+    updateDragSelectUi();
+}
+
+void MainWindow::updateDragSelectUi() {
+    if (!btn_drag_select_) return;
+    btn_drag_select_->setProperty("active", drag_select_mode_);
+    repolish(btn_drag_select_);
+    btn_drag_select_->setIcon(icons::icon(
+        IconId::BoxSelect,
+        drag_select_mode_ ? theme::accent() : theme::textSecondary(),
+        14));
+    btn_drag_select_->setToolTip(
+        drag_select_mode_
+            ? QStringLiteral("Drag-Select Mode: ON (Ctrl+B)\nDrag across rows to select multiple tracks")
+            : QStringLiteral("Drag-Select Mode: OFF (Ctrl+B)\nClick or press Ctrl+B to enable rubber-band drag selection"));
+}
+
 void MainWindow::updateDacButtonUi(bool is_dac) {
     if (!btn_dac_) return;
     const QString label = QString::fromStdString(output_label_);
@@ -961,6 +1206,9 @@ void MainWindow::saveAllSettings() {
     s.eq_preset = eq_panel_->presetName();
     s.output_device = engine_.outputDevice();
     s.output_label = output_label_;
+    s.lyrics_show_romaji = lyrics_show_romaji_;
+    s.lyrics_show_th = lyrics_show_th_;
+    s.lyrics_show_en = lyrics_show_en_;
     store_.saveSettings(s);
 }
 
@@ -1203,8 +1451,11 @@ void MainWindow::showAboutDialog() {
         {"Left / Right", "Seek backward / forward 5s"},
         {"Alt + Up / Down", "Reorder selected track"},
         {"Enter", "Play selected track"},
+        {"Ctrl + B", "Toggle drag-select mode"},
+        {"Ctrl + A", "Select all tracks"},
+        {"Ctrl + C", "Copy selected tracks to clipboard"},
         {"Ctrl + V", "Paste audio files into playlist"},
-        {"Delete", "Remove selected track"},
+        {"Delete", "Remove selected track(s)"},
         {"F1", "Open About & Shortcuts"},
     };
 
@@ -1263,6 +1514,53 @@ void MainWindow::insertPathsAtRow(const std::vector<std::string>& paths, int ins
     }
 }
 
+void MainWindow::selectAllTracks() {
+    if (!table_ || !table_->isVisible() || table_->rowCount() <= 0) return;
+    table_->setFocus();
+    table_->selectAll();
+    updateTrackCountLabel();
+    updateTrackActionStates();
+}
+
+void MainWindow::copySelectedTracksToClipboard() {
+    if (!table_) return;
+    std::vector<int> rows = table_->selectedRowIndices();
+    if (rows.empty() && table_->currentRow() >= 0) {
+        rows.push_back(table_->currentRow());
+    }
+    if (rows.empty()) return;
+
+    const auto& list = store_.tracks();
+    QList<QUrl> urls;
+    QStringList gnome_lines;
+    gnome_lines.append(QStringLiteral("copy"));
+    QStringList plain_paths;
+
+    for (int r : rows) {
+        if (r < 0 || r >= static_cast<int>(list.size())) continue;
+        const QString path = QString::fromStdString(list[static_cast<size_t>(r)].path);
+        if (path.isEmpty()) continue;
+        QUrl u = QUrl::fromLocalFile(path);
+        urls.append(u);
+        gnome_lines.append(QString::fromUtf8(u.toEncoded()));
+        plain_paths.append(path);
+    }
+    if (urls.isEmpty()) return;
+
+    auto* mime = new QMimeData();
+    mime->setUrls(urls);
+    mime->setData(QStringLiteral("x-special/gnome-copied-files"), gnome_lines.join(QLatin1Char('\n')).toUtf8());
+    mime->setText(plain_paths.join(QLatin1Char('\n')));
+    QApplication::clipboard()->setMimeData(mime);
+
+    if (lbl_track_count_) {
+        const int n = static_cast<int>(urls.size());
+        lbl_track_count_->setText(
+            QStringLiteral("Copied %1 %2").arg(n).arg(n == 1 ? QStringLiteral("track") : QStringLiteral("tracks")));
+        if (copy_feedback_timer_) copy_feedback_timer_->start();
+    }
+}
+
 void MainWindow::pasteFromClipboard(int insert_row) {
     const QClipboard* cb = QApplication::clipboard();
     if (!cb) return;
@@ -1310,26 +1608,63 @@ void MainWindow::moveTrackInActivePlaylist(int from_row, int to_row) {
     store_.save();
 }
 
-void MainWindow::removeSelectedTrack() {
-    int row = table_->currentRow();
-    if (row < 0) return;
+void MainWindow::moveTracksInActivePlaylist(const QList<int>& rows, int insert_row) {
     std::string active = store_.activePlaylistName();
+    std::vector<int> vec;
+    vec.reserve(static_cast<size_t>(rows.size()));
+    for (int r : rows) vec.push_back(r);
+
+    std::vector<int> new_rows;
+    if (!store_.moveTracks(active, vec, insert_row, &new_rows)) return;
+
     if (active == playing_playlist_) {
-        if (row < current_track_index_) {
-            --current_track_index_;
-        } else if (row == current_track_index_) {
-            stopPlayback();
-            current_track_index_ = -1;
-        }
+        current_track_index_ = PlaylistStore::remapIndexAfterMultiMove(current_track_index_, vec, insert_row);
     }
-    store_.removeTrack(active, row);
+
     loadActivePlaylistTable();
-    if (row < table_->rowCount()) {
-        table_->selectRow(row);
-    } else if (table_->rowCount() > 0) {
-        table_->selectRow(table_->rowCount() - 1);
+    if (!new_rows.empty() && table_->selectionModel()) {
+        const int lo = new_rows.front();
+        const int hi = new_rows.back();
+        QItemSelection sel(table_->model()->index(lo, 0), table_->model()->index(hi, table_->columnCount() - 1));
+        table_->selectionModel()->select(sel, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        table_->setCurrentCell(lo, 0, QItemSelectionModel::NoUpdate);
     }
     store_.save();
+    updateTrackCountLabel();
+    updateTrackActionStates();
+}
+
+void MainWindow::removeSelectedTrack() {
+    std::vector<int> rows = table_->selectedRowIndices();
+    if (rows.empty() && table_->currentRow() >= 0) {
+        rows.push_back(table_->currentRow());
+    }
+    if (rows.empty()) return;
+
+    std::string active = store_.activePlaylistName();
+    const int first_row = rows.front();
+
+    if (active == playing_playlist_ && current_track_index_ >= 0) {
+        const int next_active = PlaylistStore::remapIndexAfterMultiRemove(current_track_index_, rows);
+        if (next_active < 0) {
+            stopPlayback();
+            current_track_index_ = -1;
+        } else {
+            current_track_index_ = next_active;
+        }
+    }
+
+    if (store_.removeTracks(active, rows) <= 0) return;
+
+    loadActivePlaylistTable();
+    if (table_->rowCount() > 0) {
+        const int next_sel = std::min(first_row, table_->rowCount() - 1);
+        table_->selectRow(next_sel);
+        table_->setCurrentCell(next_sel, 0, QItemSelectionModel::NoUpdate);
+    }
+    store_.save();
+    updateTrackCountLabel();
+    updateTrackActionStates();
 }
 
 bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
@@ -1372,20 +1707,30 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
             lyrics = loadLyricsForAudioFile(track.path, track.embedded_lyrics);
         }
     }
+    auto cover_bytes = extractCoverArtBytes(track.path);
+    lyrics_view_->setTrackVisuals(
+        QString::fromStdString(track.title),
+        QString::fromStdString(track.artist),
+        QString::fromStdString(track.album),
+        cover_bytes);
     lyrics_view_->setLyrics(lyrics);
+    lyrics_view_->setPlaybackClock(0.0, true);
 
     if (store_.activePlaylistName() == playing_playlist_) {
         loadActivePlaylistTable();
     }
 
     if (mpris_) {
+        QString art_url = writeMprisCoverArtUrl(track.path);
         mpris_->updateMetadata(
             QString::fromStdString(track.title),
             QString::fromStdString(track.artist),
             QString::fromStdString(track.album),
             track.duration,
-            index);
+            index,
+            art_url);
         mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
+        mpris_->emitSeeked(0.0);
     }
     return true;
 }
@@ -1416,7 +1761,7 @@ void MainWindow::stopPlayback() {
     engine_.stop();
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     seek_slider_->setValue(0);
-    lyrics_view_->setActiveTime(0.0);
+    lyrics_view_->setPlaybackClock(0.0, false);
     updatePlayPauseUi(PlaybackState::Stopped);
 }
 
@@ -1466,7 +1811,8 @@ void MainWindow::playPrevious() {
         engine_.seek(0.0);
         lbl_elapsed_->setText(QStringLiteral("00:00"));
         seek_slider_->setValue(0);
-        lyrics_view_->setActiveTime(0.0);
+        lyrics_view_->setPlaybackClock(0.0, engine_.isPlaying());
+        if (mpris_) mpris_->emitSeeked(0.0);
     } else {
         int prev_idx = current_track_index_ - 1;
         if (prev_idx < 0) prev_idx = static_cast<int>(list.size()) - 1;
@@ -1485,7 +1831,8 @@ void MainWindow::seekToFraction(double fraction) {
     engine_.seek(target);
     lbl_elapsed_->setText(QString::fromStdString(formatSeconds(target)));
     seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(fraction, 0.0, 1.0) * 1000.0)));
-    lyrics_view_->setActiveTime(target);
+    lyrics_view_->setPlaybackClock(target, engine_.isPlaying());
+    if (mpris_) mpris_->emitSeeked(target);
 }
 
 void MainWindow::seekRelative(double delta_sec) {
@@ -1498,7 +1845,8 @@ void MainWindow::seekRelative(double delta_sec) {
     if (dur > 0.0) {
         seek_slider_->setValue(static_cast<int>(std::llround((target / dur) * 1000.0)));
     }
-    lyrics_view_->setActiveTime(target);
+    lyrics_view_->setPlaybackClock(target, engine_.isPlaying());
+    if (mpris_) mpris_->emitSeeked(target);
 }
 
 void MainWindow::adjustVolume(double delta) {
@@ -1574,7 +1922,7 @@ void MainWindow::onClockTick() {
         lbl_total_->setText(QString::fromStdString(formatSeconds(dur)));
         seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(pos / dur, 0.0, 1.0) * 1000.0)));
     }
-    lyrics_view_->setActiveTime(pos);
+    lyrics_view_->setPlaybackClock(pos, true);
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
