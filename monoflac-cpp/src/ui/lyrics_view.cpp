@@ -706,10 +706,15 @@ protected:
         if (max_scroll <= 0.0) return;
 
         double delta_px = 0.0;
-        if (!event->pixelDelta().isNull()) {
-            delta_px = event->pixelDelta().y();
+        const int angle_y = event->angleDelta().y();
+        if (std::abs(angle_y) >= 60) {
+            // Discrete mouse wheel notch (avoid Wayland reporting tiny pixelDelta alongside angleDelta)
+            delta_px = angle_y * 1.65;
+        } else if (!event->pixelDelta().isNull()) {
+            // Smooth touchpad / high-res scroll
+            delta_px = event->pixelDelta().y() * 2.5;
         } else {
-            delta_px = event->angleDelta().y() * 0.65;
+            delta_px = angle_y * 1.65;
         }
         target_scroll_y_ = std::clamp(target_scroll_y_ - delta_px, 0.0, max_scroll);
         manual_scroll_until_ms_ = nowMs() + 3500;
@@ -1084,11 +1089,12 @@ private:
             updateTargetScroll(false);
         }
 
-        // Exponential spring scroll smoothing (snappy yet silky)
+        // Exponential spring scroll smoothing (snappy for manual wheel, silky for auto-follow)
         const double diff = target_scroll_y_ - scroll_y_;
         const bool scroll_moving = std::abs(diff) > 0.35;
         if (scroll_moving) {
-            const double alpha = 1.0 - std::exp(-9.0 * dt);
+            const double rate = (nowMs() < manual_scroll_until_ms_) ? 20.0 : 9.0;
+            const double alpha = 1.0 - std::exp(-rate * dt);
             scroll_y_ += diff * alpha;
         } else {
             scroll_y_ = target_scroll_y_;
