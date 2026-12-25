@@ -88,7 +88,8 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
           Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus |
               Qt::WindowTransparentForInput),
       cover_cache_(64),
-      latest_request_id_(std::make_shared<std::atomic<uint64_t>>(0)) {
+      async_state_(std::make_shared<AsyncState>()) {
+    async_state_->target = this;
     setAttribute(Qt::WA_ShowWithoutActivating, true);
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
@@ -165,7 +166,9 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
 }
 
 TrackHoverCard::~TrackHoverCard() {
-    latest_request_id_->store(0, std::memory_order_release);
+    async_state_->latest_request_id.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(async_state_->invoke_mutex);
+    async_state_->target = nullptr;
 }
 
 QPixmap TrackHoverCard::makeRoundedCover(const QPixmap& src, int size, int radius, qreal dpr) {
@@ -267,7 +270,7 @@ void TrackHoverCard::requestCoverArt(const std::string& file_path, qreal dpr) {
     ensurePlaceholderForDpr(dpr);
 
     const uint64_t req_id = ++cover_request_id_;
-    latest_request_id_->store(req_id, std::memory_order_release);
+    async_state_->latest_request_id.store(req_id, std::memory_order_release);
 
     const QString key = QString::fromStdString(file_path);
     if (QPixmap* cached = cover_cache_.object(key)) {
@@ -281,12 +284,12 @@ void TrackHoverCard::requestCoverArt(const std::string& file_path, qreal dpr) {
     }
 
     QPointer<TrackHoverCard> self(this);
-    auto latest_req = latest_request_id_;
+    auto state = async_state_;
     std::string path = file_path;
 
     QThreadPool::globalInstance()->start(QRunnable::create(
-        [self, latest_req, req_id, path = std::move(path), dpr]() mutable {
-            if (latest_req->load(std::memory_order_acquire) != req_id) {
+        [self, state, req_id, path = std::move(path), dpr]() mutable {
+            if (state->latest_request_id.load(std::memory_order_acquire) != req_id) {
                 return;
             }
 
@@ -304,16 +307,23 @@ void TrackHoverCard::requestCoverArt(const std::string& file_path, qreal dpr) {
                 }
             }
 
-            if (latest_req->load(std::memory_order_acquire) == 0) {
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target || state->latest_request_id.load(std::memory_order_acquire) == 0) {
                 return;
             }
 
             QMetaObject::invokeMethod(
-                self,
+                state->target,
                 [self, req_id, path = std::move(path), dpr, img = std::move(img)]() {
                     if (!self) return;
 
                     const bool dpr_matches = std::abs(self->placeholder_dpr_ - dpr) <= 0.01;
+                    const bool should_display =
+                        self->isVisible() && self->cover_request_id_ == req_id && self->last_path_ == path;
+                    if (!dpr_matches && !should_display) {
+                        return;
+                    }
+
                     QPixmap result;
                     if (!img.isNull()) {
                         result = makeRoundedCover(QPixmap::fromImage(img), kCoverSize, kCoverRadius, dpr);
@@ -327,7 +337,7 @@ void TrackHoverCard::requestCoverArt(const std::string& file_path, qreal dpr) {
                         self->cover_cache_.insert(QString::fromStdString(path), new QPixmap(result));
                     }
 
-                    if (self->isVisible() && self->cover_request_id_ == req_id && self->last_path_ == path) {
+                    if (should_display) {
                         self->cover_lbl_->setPixmap(result);
                     }
                 },
@@ -466,7 +476,7 @@ void TrackHoverCard::updateTrackMetadata(const TrackInfo& track) {
 
 void TrackHoverCard::hideCard() {
     const uint64_t next = ++cover_request_id_;
-    latest_request_id_->store(next, std::memory_order_release);
+    async_state_->latest_request_id.store(next, std::memory_order_release);
     if (isVisible()) {
         hide();
     }

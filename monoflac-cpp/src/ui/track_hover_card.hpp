@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <QCache>
@@ -52,13 +53,19 @@ private:
     QLabel* details_lbl_ = nullptr;
     QLabel* filename_lbl_ = nullptr;
 
+    struct AsyncState {
+        std::atomic<uint64_t> latest_request_id{0};
+        std::mutex invoke_mutex;
+        TrackHoverCard* target = nullptr;
+    };
+
     QCache<QString, QPixmap> cover_cache_;
     QPixmap placeholder_pixmap_;
     qreal placeholder_dpr_ = 0.0;
     std::string last_path_;
     QPoint last_local_pos_;
     uint64_t cover_request_id_ = 0;
-    std::shared_ptr<std::atomic<uint64_t>> latest_request_id_;
+    std::shared_ptr<AsyncState> async_state_;
 };
 
 }  // namespace monoflac
