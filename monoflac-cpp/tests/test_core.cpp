@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -5,6 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -14,6 +19,7 @@
 #include "core/lrc_parser.hpp"
 #include "core/metadata.hpp"
 #include "core/playlist_store.hpp"
+#include "core/shuffle_queue.hpp"
 
 #include <QByteArray>
 #include <QUrl>
@@ -648,6 +654,319 @@ void testAudioEngineRealSeekWhilePlayingAndPaused() {
     std::cout << "[PASS] testAudioEngineRealSeekWhilePlayingAndPaused\n";
 }
 
+void testVolumePerceptualCurve() {
+    assert(volumeToLinearGain(-0.5) == 0.0);
+    assert(volumeToLinearGain(0.0) == 0.0);
+    assert(volumeToLinearGain(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+    assert(volumeToLinearGain(0.9999) == 1.0);
+    assert(volumeToLinearGain(1.0) == 1.0);
+    assert(volumeToLinearGain(1.5) == 1.0);
+
+    // Cubic perceptual taper: 50% -> 0.125 (~-18.06 dB)
+    assert(std::abs(volumeToLinearGain(0.5) - 0.125) < 1e-9);
+    assert(std::abs(volumeToLinearGain(0.25) - 0.015625) < 1e-9);
+
+    double prev = 0.0;
+    for (int pct = 1; pct <= 100; ++pct) {
+        double g = volumeToLinearGain(pct / 100.0);
+        assert(g > prev);
+        prev = g;
+    }
+    std::cout << "[PASS] testVolumePerceptualCurve\n";
+}
+
+void testEqualizerSetBandsResetAndClickFreeCrossfade() {
+    EqualizerDSP dsp;
+    constexpr int sr = 44100;
+    constexpr size_t block = 2048;
+
+    auto makeSineBlock = [&](size_t start_frame, size_t count) {
+        std::vector<float> buf(count * 2);
+        for (size_t i = 0; i < count; ++i) {
+            float s = 0.25f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(start_frame + i) / sr);
+            buf[2 * i] = s;
+            buf[2 * i + 1] = s;
+        }
+        return buf;
+    };
+
+    // 1. Initial flat bypass when enabled with all-zero gains must remain bit-perfect
+    dsp.setEnabled(true);
+    auto flat_init = makeSineBlock(0, block);
+    auto flat_init_orig = flat_init;
+    dsp.processInterleaved(flat_init.data(), block, sr, 2);
+    assert(flat_init == flat_init_orig);
+
+    // 2. Active preset -> Preset switch must crossfade smoothly (no boundary step click)
+    std::array<double, kEqBandCount> bass_boost = {9.0, 7.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<double, kEqBandCount> bass_cut = {-9.0, -7.0, -5.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    dsp.setBands(bass_boost);
+    auto chunk1 = makeSineBlock(0, block);
+    dsp.processInterleaved(chunk1.data(), block, sr, 2);
+    const float last_before_switch = chunk1[(block - 1) * 2];
+
+    dsp.setBands(bass_cut);
+    auto chunk2 = makeSineBlock(block, block);
+    dsp.processInterleaved(chunk2.data(), block, sr, 2);
+    const float first_after_switch = chunk2[0];
+    assert(std::abs(first_after_switch - last_before_switch) < 0.05f);
+
+    // 3. Active preset -> Flat switch must crossfade smoothly, then leave post-fade tail & next block bit-perfect
+    std::array<double, kEqBandCount> flat_bands{};
+    const float last_before_flat = chunk2[(block - 1) * 2];
+    dsp.setBands(flat_bands);
+    auto chunk3 = makeSineBlock(block * 2, block);
+    auto chunk3_orig = chunk3;
+    dsp.processInterleaved(chunk3.data(), block, sr, 2);
+    const float first_into_flat = chunk3[0];
+    assert(std::abs(first_into_flat - last_before_flat) < 0.05f);
+    // After ~10ms (~441 frames at 44.1kHz), remaining frames in chunk3 must be untouched bit-perfect
+    for (size_t f = 500; f < block; ++f) {
+        assert(chunk3[2 * f] == chunk3_orig[2 * f]);
+        assert(chunk3[2 * f + 1] == chunk3_orig[2 * f + 1]);
+    }
+    auto chunk4 = makeSineBlock(block * 3, block);
+    auto chunk4_orig = chunk4;
+    dsp.processInterleaved(chunk4.data(), block, sr, 2);
+    assert(chunk4 == chunk4_orig);
+
+    // 4. Re-enabling a zeroed band after setBands() must start from clean filter state (silence -> silence)
+    dsp.setBands(bass_boost);
+    std::vector<float> silence(512 * 2, 0.0f);
+    dsp.processInterleaved(silence.data(), 512, sr, 2);
+    for (float s : silence) {
+        assert(std::abs(s) < 1e-6f);
+    }
+
+    std::cout << "[PASS] testEqualizerSetBandsResetAndClickFreeCrossfade\n";
+}
+
+void testLrcBomStrippingAndDuetSidecars() {
+    // 1. UTF-8 BOM at start of synced LRC must not break first timestamp
+    const std::string bom = "\xEF\xBB\xBF";
+    const std::string bom_lrc =
+        bom + "[00:01.25]First BOM line\n"
+              "[00:05.00]Second line\n";
+    auto lines = parseLrcContent(bom_lrc);
+    assert(lines.size() == 2);
+    assert(std::abs(lines[0].time_sec - 1.25) < 1e-3);
+    assert(lines[0].text == "First BOM line");
+    assert(lines[1].text == "Second line");
+
+    // 2. UTF-8 BOM on unsynced embedded lyrics fallback
+    auto unsynced = loadLyricsForAudioFile("/nonexistent/bom_song.flac", bom + "Unsynced A\nUnsynced B\n");
+    assert(unsynced.size() == 2);
+    assert(unsynced[0].text == "Unsynced A");
+    assert(unsynced[1].text == "Unsynced B");
+
+    // 3. Duet lines sharing identical timestamp receive shared + paired sidecars
+    const std::string duet_lrc =
+        "[x-translated:10000:Shared English]\n"
+        "[x-romanized:10000:romaji voice one]\n"
+        "[x-romanized:10000:romaji voice two]\n"
+        "[x-translated-th:10012:แปลหนึ่ง]\n"
+        "[x-translated-th:10012:แปลสอง]\n"
+        "[00:10.00]v1: 歌一\n"
+        "[00:10.00]v2: 歌二\n";
+    auto duet = parseLrcContent(duet_lrc);
+    assert(duet.size() == 2);
+    assert(duet[0].voice == "v1");
+    assert(duet[1].voice == "v2");
+    assert(duet[0].translation_en == "Shared English");
+    assert(duet[1].translation_en == "Shared English");
+    assert(duet[0].romaji == "romaji voice one");
+    assert(duet[1].romaji == "romaji voice two");
+    assert(duet[0].translation_th == "แปลหนึ่ง");
+    assert(duet[1].translation_th == "แปลสอง");
+
+    std::cout << "[PASS] testLrcBomStrippingAndDuetSidecars\n";
+}
+
+void testShuffleQueueFullCycleHistoryAndExclusions() {
+    ShuffleQueue sq;
+    sq.setSeed(42);
+    sq.reset(5, 0);
+    assert(sq.currentIndex() == 0);
+
+    // Cycle 1: remaining 4 tracks appear once each, no repeats
+    std::vector<int> cycle1 = {0};
+    for (int i = 0; i < 4; ++i) {
+        int idx = sq.next(5);
+        assert(idx >= 0 && idx < 5);
+        cycle1.push_back(idx);
+    }
+    std::set<int> set1(cycle1.begin(), cycle1.end());
+    assert(set1.size() == 5);
+    const int last_of_cycle1 = cycle1.back();
+
+    // Cycle 2 rollover: first track must not repeat immediately preceding track
+    std::vector<int> cycle2;
+    for (int i = 0; i < 5; ++i) {
+        int idx = sq.next(5);
+        assert(idx >= 0 && idx < 5);
+        cycle2.push_back(idx);
+    }
+    assert(cycle2.front() != last_of_cycle1);
+    std::set<int> set2(cycle2.begin(), cycle2.end());
+    assert(set2.size() == 5);
+
+    // History navigation: previous() walks back cleanly, next() replays forward history
+    const int cur_before_back = sq.currentIndex();
+    assert(cur_before_back == cycle2[4]);
+    assert(sq.previous() == cycle2[3]);
+    assert(sq.previous() == cycle2[2]);
+    assert(sq.next(5) == cycle2[3]);
+    assert(sq.next(5) == cycle2[4]);
+
+    // Walking all the way to the beginning of history returns -1 at start
+    for (int i = 0; i < 9; ++i) {
+        assert(sq.previous() >= 0);
+    }
+    assert(sq.currentIndex() == 0);
+    assert(sq.previous() == -1);
+
+    // Manual pick via setCurrent() truncates forward history and records pick
+    sq.setCurrent(3, 5);
+    assert(sq.currentIndex() == 3);
+    assert(sq.previous() == 0);
+    assert(sq.next(5) == 3);
+
+    // Exclusions: skip excluded tracks without losing unvisited ones; all excluded -> -1
+    sq.setSeed(123);
+    sq.reset(4, 0);
+    int p1 = sq.next(4, {1, 2});
+    assert(p1 == 3);
+    int p2 = sq.next(4, {0, 1, 2, 3});
+    assert(p2 == -1);
+    // Once unexcluded, remaining unvisited tracks {1, 2} are still served
+    int p3 = sq.next(4);
+    int p4 = sq.next(4);
+    assert((p3 == 1 && p4 == 2) || (p3 == 2 && p4 == 1));
+
+    sq.invalidate();
+    assert(sq.currentIndex() == -1);
+    assert(sq.previous() == -1);
+
+    std::cout << "[PASS] testShuffleQueueFullCycleHistoryAndExclusions\n";
+}
+
+void testAppSettingsExtendedPersistenceAndClamping() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir_path = fs::temp_directory_path() / "monoflac_settings_ext_test";
+    fs::remove_all(tmp_dir_path);
+    std::string tmp_dir = pathToUtf8(tmp_dir_path);
+
+    {
+        PlaylistStore store(tmp_dir);
+        AppSettings s;
+        s.output_is_dac = true;
+        s.play_mode = 2;
+        s.shuffle_mode = true;
+        s.window_width = 1280;
+        s.window_height = 800;
+        s.eq_visible = true;
+        s.lyrics_visible = true;
+        s.splitter_left = 820;
+        s.splitter_right = 420;
+        store.saveSettings(s);
+
+        AppSettings loaded = store.loadSettings();
+        assert(loaded.output_is_dac == true);
+        assert(loaded.play_mode == 2);
+        assert(loaded.shuffle_mode == true);
+        assert(loaded.window_width == 1280);
+        assert(loaded.window_height == 800);
+        assert(loaded.eq_visible == true);
+        assert(loaded.lyrics_visible == true);
+        assert(loaded.splitter_left == 820);
+        assert(loaded.splitter_right == 420);
+
+        // Clamping out-of-range values
+        AppSettings bad;
+        bad.play_mode = 99;
+        bad.window_width = 120;
+        bad.window_height = 80;
+        bad.splitter_left = 10;
+        bad.splitter_right = -50;
+        store.saveSettings(bad);
+
+        AppSettings clamped = store.loadSettings();
+        assert(clamped.play_mode == 2);
+        assert(clamped.window_width == 780);
+        assert(clamped.window_height == 480);
+        assert(clamped.splitter_left == 200);
+        assert(clamped.splitter_right == 200);
+    }
+
+    fs::remove_all(tmp_dir_path);
+    std::cout << "[PASS] testAppSettingsExtendedPersistenceAndClamping\n";
+}
+
+void testAudioEngineTypedErrorsAndBackwardCompat() {
+    namespace fs = std::filesystem;
+    fs::path corrupt_path = fs::temp_directory_path() / "monoflac_corrupt_test.flac";
+    {
+        std::ofstream f(corrupt_path, std::ios::binary);
+        f << "NOT_A_VALID_FLAC_STREAM_0123456789";
+    }
+
+    AudioEngine engine;
+    engine.setOutputDevice("null");
+
+    std::mutex mu;
+    std::string legacy_msg;
+    std::string typed_msg;
+    AudioErrorKind typed_kind = AudioErrorKind::OutputDevice;
+    std::atomic<int> legacy_count{0};
+    std::atomic<int> typed_count{0};
+    std::atomic<bool> eos_fired{false};
+
+    engine.setOnEos([&]() { eos_fired.store(true); });
+    engine.setOnError([&](const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mu);
+        legacy_msg = msg;
+        legacy_count.fetch_add(1);
+    });
+    engine.setOnTypedError([&](AudioErrorKind kind, const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mu);
+        typed_kind = kind;
+        typed_msg = msg;
+        typed_count.fetch_add(1);
+    });
+
+    // 1. Missing file -> FileDecode error on both legacy and typed callbacks
+    assert(engine.load("/nonexistent/monoflac_missing_track.flac", true, 0.0));
+    for (int i = 0; i < 60 && typed_count.load() < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    assert(legacy_count.load() == 1);
+    assert(typed_count.load() == 1);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        assert(typed_kind == AudioErrorKind::FileDecode);
+        assert(!legacy_msg.empty());
+        assert(legacy_msg == typed_msg);
+    }
+    assert(!eos_fired.load());
+
+    // 2. Corrupt file -> FileDecode error again
+    assert(engine.load(pathToUtf8(corrupt_path), true, 0.0));
+    for (int i = 0; i < 60 && typed_count.load() < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    assert(legacy_count.load() == 2);
+    assert(typed_count.load() == 2);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        assert(typed_kind == AudioErrorKind::FileDecode);
+    }
+    assert(!eos_fired.load());
+
+    engine.stop();
+    fs::remove(corrupt_path);
+    std::cout << "[PASS] testAudioEngineTypedErrorsAndBackwardCompat\n";
+}
+
 }  // namespace
 
 int main() {
@@ -661,6 +980,12 @@ int main() {
     testClipboardPathParsing();
     testPipeWireSinkParsing();
     testAudioEngineRealSeekWhilePlayingAndPaused();
+    testVolumePerceptualCurve();
+    testEqualizerSetBandsResetAndClickFreeCrossfade();
+    testLrcBomStrippingAndDuetSidecars();
+    testShuffleQueueFullCycleHistoryAndExclusions();
+    testAppSettingsExtendedPersistenceAndClamping();
+    testAudioEngineTypedErrorsAndBackwardCompat();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;
 }
