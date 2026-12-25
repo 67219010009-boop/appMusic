@@ -18,6 +18,15 @@ struct AppSettings {
     std::string eq_preset = "Flat";
     std::string output_device = "default";
     std::string output_label = "Auto";
+    bool output_is_dac = false;
+    int play_mode = 1;
+    bool shuffle_mode = false;
+    int window_width = 1020;
+    int window_height = 660;
+    bool eq_visible = false;
+    bool lyrics_visible = false;
+    int splitter_left = 700;
+    int splitter_right = 320;
     bool lyrics_show_romaji = true;
     bool lyrics_show_th = true;
     bool lyrics_show_en = false;

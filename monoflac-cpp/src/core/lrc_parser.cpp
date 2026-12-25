@@ -38,6 +38,16 @@ std::string trimRight(const std::string& s) {
     return s.substr(0, end + 1);
 }
 
+std::string stripUtf8Bom(const std::string& s) {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        return s.substr(3);
+    }
+    return s;
+}
+
 std::string toLowerAscii(std::string s) {
     for (char& ch : s) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -199,11 +209,14 @@ std::vector<LyricWord> decodeRomajiWordsJson(const std::string& b64) {
     return words;
 }
 
-struct SidecarEntry {
-    std::string romaji;
-    std::string translation_th;
-    std::string translation_en;
-    std::vector<LyricWord> romaji_words;
+struct SidecarBucket {
+    std::vector<std::string> plain_romaji;
+    std::vector<std::string> b64_romaji;
+    std::vector<std::string> plain_translation_th;
+    std::vector<std::string> b64_translation_th;
+    std::vector<std::string> plain_translation_en;
+    std::vector<std::string> b64_translation_en;
+    std::vector<std::vector<LyricWord>> romaji_words;
 };
 
 // Matches [x-<tag>:<ms>:<payload>] without regex overhead.
@@ -316,39 +329,76 @@ void buildWordsFromTokens(
     out_text = trim(out_text);
 }
 
-void attachSidecars(std::vector<LyricLine>& lines, const std::map<int64_t, SidecarEntry>& sidecars) {
+void attachSidecars(std::vector<LyricLine>& lines, const std::map<int64_t, SidecarBucket>& sidecars) {
     if (lines.empty() || sidecars.empty()) return;
 
-    for (const auto& [ms, entry] : sidecars) {
-        int best_idx = -1;
+    for (const auto& [ms, bucket] : sidecars) {
         int64_t best_diff = 51;  // match strictly within +-50 ms
-        for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+        for (size_t i = 0; i < lines.size(); ++i) {
             int64_t line_ms = static_cast<int64_t>(std::llround(lines[i].time_sec * 1000.0));
             int64_t diff = std::llabs(line_ms - ms);
             if (diff < best_diff) {
                 best_diff = diff;
-                best_idx = i;
-                if (diff == 0) break;
             }
         }
-        if (best_idx < 0) continue;
+        if (best_diff > 50) continue;
 
-        LyricLine& target = lines[best_idx];
-        if (!entry.romaji.empty() && target.romaji.empty()) {
-            target.romaji = entry.romaji;
+        std::vector<size_t> matching_indices;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            int64_t line_ms = static_cast<int64_t>(std::llround(lines[i].time_sec * 1000.0));
+            if (std::llabs(line_ms - ms) == best_diff) {
+                matching_indices.push_back(i);
+            }
         }
-        if (!entry.translation_th.empty() && target.translation_th.empty()) {
-            target.translation_th = entry.translation_th;
-        }
-        if (!entry.translation_en.empty() && target.translation_en.empty()) {
-            target.translation_en = entry.translation_en;
-        }
-        if (!entry.romaji_words.empty() && target.romaji_words.empty()) {
-            target.romaji_words = entry.romaji_words;
-            if (target.romaji.empty()) {
-                std::string joined;
-                for (const auto& w : target.romaji_words) joined += w.text;
-                target.romaji = trim(joined);
+        if (matching_indices.empty()) continue;
+
+        auto attachStringField = [&](const std::vector<std::string>& vals, auto getter) {
+            if (vals.empty()) return;
+            if (vals.size() == 1) {
+                for (size_t idx : matching_indices) {
+                    std::string& field = getter(lines[idx]);
+                    if (field.empty()) {
+                        field = vals[0];
+                    }
+                }
+            } else {
+                const size_t count = std::min(vals.size(), matching_indices.size());
+                for (size_t k = 0; k < count; ++k) {
+                    std::string& field = getter(lines[matching_indices[k]]);
+                    if (field.empty()) {
+                        field = vals[k];
+                    }
+                }
+            }
+        };
+
+        attachStringField(bucket.plain_romaji, [](LyricLine& l) -> std::string& { return l.romaji; });
+        attachStringField(bucket.b64_romaji, [](LyricLine& l) -> std::string& { return l.romaji; });
+        attachStringField(bucket.plain_translation_th, [](LyricLine& l) -> std::string& { return l.translation_th; });
+        attachStringField(bucket.b64_translation_th, [](LyricLine& l) -> std::string& { return l.translation_th; });
+        attachStringField(bucket.plain_translation_en, [](LyricLine& l) -> std::string& { return l.translation_en; });
+        attachStringField(bucket.b64_translation_en, [](LyricLine& l) -> std::string& { return l.translation_en; });
+
+        if (!bucket.romaji_words.empty()) {
+            auto applyWords = [](LyricLine& target, const std::vector<LyricWord>& words) {
+                if (target.romaji_words.empty()) {
+                    target.romaji_words = words;
+                    if (target.romaji.empty()) {
+                        std::string joined;
+                        for (const auto& w : target.romaji_words) joined += w.text;
+                        target.romaji = trim(joined);
+                    }
+                }
+            };
+            if (bucket.romaji_words.size() == 1) {
+                for (size_t idx : matching_indices) {
+                    applyWords(lines[idx], bucket.romaji_words[0]);
+                }
+            } else {
+                const size_t count = std::min(bucket.romaji_words.size(), matching_indices.size());
+                for (size_t k = 0; k < count; ++k) {
+                    applyWords(lines[matching_indices[k]], bucket.romaji_words[k]);
+                }
             }
         }
     }
@@ -404,9 +454,9 @@ bool hasWordTiming(const std::vector<LyricLine>& lines) {
 
 std::vector<LyricLine> parseLrcContent(const std::string& content) {
     std::vector<LyricLine> result;
-    std::map<int64_t, SidecarEntry> sidecars;
+    std::map<int64_t, SidecarBucket> sidecars;
 
-    std::istringstream iss(content);
+    std::istringstream iss(stripUtf8Bom(content));
     std::string raw_line;
     while (std::getline(iss, raw_line)) {
         if (!raw_line.empty() && raw_line.back() == '\r') {
@@ -420,34 +470,29 @@ std::vector<LyricLine> parseLrcContent(const std::string& content) {
         int64_t sc_ms = 0;
         std::string sc_payload;
         if (parseSidecarTag(trimmed_line, sc_tag, sc_ms, sc_payload)) {
-            SidecarEntry& entry = sidecars[sc_ms];
+            SidecarBucket& bucket = sidecars[sc_ms];
             if (sc_tag == "x-romanized") {
                 std::string val = trim(sc_payload);
-                if (!val.empty()) entry.romaji = std::move(val);
+                if (!val.empty()) bucket.plain_romaji.push_back(std::move(val));
             } else if (sc_tag == "x-translated") {
                 std::string val = trim(sc_payload);
-                if (!val.empty()) entry.translation_en = std::move(val);
+                if (!val.empty()) bucket.plain_translation_en.push_back(std::move(val));
             } else if (sc_tag == "x-translated-th") {
                 std::string val = trim(sc_payload);
-                if (!val.empty()) entry.translation_th = std::move(val);
+                if (!val.empty()) bucket.plain_translation_th.push_back(std::move(val));
             } else if (sc_tag == "x-romaji") {
                 std::string val = trim(decodeBase64Utf8(sc_payload));
-                if (!val.empty() && entry.romaji.empty()) entry.romaji = std::move(val);
+                if (!val.empty()) bucket.b64_romaji.push_back(std::move(val));
             } else if (sc_tag == "x-translation") {
                 std::string val = trim(decodeBase64Utf8(sc_payload));
-                if (!val.empty() && entry.translation_en.empty()) entry.translation_en = std::move(val);
+                if (!val.empty()) bucket.b64_translation_en.push_back(std::move(val));
             } else if (sc_tag == "x-translation-th") {
                 std::string val = trim(decodeBase64Utf8(sc_payload));
-                if (!val.empty() && entry.translation_th.empty()) entry.translation_th = std::move(val);
+                if (!val.empty()) bucket.b64_translation_th.push_back(std::move(val));
             } else if (sc_tag == "x-romaji-words") {
                 auto words = decodeRomajiWordsJson(sc_payload);
                 if (!words.empty()) {
-                    entry.romaji_words = std::move(words);
-                    if (entry.romaji.empty()) {
-                        std::string joined;
-                        for (const auto& w : entry.romaji_words) joined += w.text;
-                        entry.romaji = trim(joined);
-                    }
+                    bucket.romaji_words.push_back(std::move(words));
                 }
             }
             continue;
@@ -528,7 +573,7 @@ std::vector<LyricLine> loadLyricsForAudioFile(
 
         // Unsynced embedded lyrics fallback
         std::vector<LyricLine> unsynced;
-        std::istringstream iss(embedded_lyrics);
+        std::istringstream iss(stripUtf8Bom(embedded_lyrics));
         std::string line;
         while (std::getline(iss, line)) {
             LyricLine l;

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <utility>
 
 #include <QFont>
 #include <QFontMetrics>
@@ -12,12 +13,16 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLinearGradient>
+#include <QMetaObject>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPointer>
 #include <QRectF>
+#include <QRunnable>
 #include <QScreen>
 #include <QSizePolicy>
+#include <QThreadPool>
 #include <QVBoxLayout>
 
 #include "core/fs_utf8.hpp"
@@ -82,7 +87,9 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
           parent,
           Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus |
               Qt::WindowTransparentForInput),
-      cover_cache_(64) {
+      cover_cache_(64),
+      async_state_(std::make_shared<AsyncState>()) {
+    async_state_->target = this;
     setAttribute(Qt::WA_ShowWithoutActivating, true);
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
@@ -156,6 +163,12 @@ TrackHoverCard::TrackHoverCard(QWidget* parent)
 
     info_col->addStretch(1);
     root->addLayout(info_col, 1);
+}
+
+TrackHoverCard::~TrackHoverCard() {
+    async_state_->latest_request_id.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(async_state_->invoke_mutex);
+    async_state_->target = nullptr;
 }
 
 QPixmap TrackHoverCard::makeRoundedCover(const QPixmap& src, int size, int radius, qreal dpr) {
@@ -245,79 +258,170 @@ QPixmap TrackHoverCard::makePlaceholderVinyl(int size, int radius, qreal dpr) {
     return out;
 }
 
-QPixmap TrackHoverCard::loadOrBuildCoverPixmap(const std::string& file_path, qreal dpr) {
+void TrackHoverCard::ensurePlaceholderForDpr(qreal dpr) {
     if (std::abs(placeholder_dpr_ - dpr) > 0.01) {
         placeholder_dpr_ = dpr;
         placeholder_pixmap_ = makePlaceholderVinyl(kCoverSize, kCoverRadius, dpr);
         cover_cache_.clear();
     }
+}
 
-    QString key = QString::fromStdString(file_path);
+void TrackHoverCard::requestCoverArt(const std::string& file_path, qreal dpr) {
+    ensurePlaceholderForDpr(dpr);
+
+    const uint64_t req_id = ++cover_request_id_;
+    async_state_->latest_request_id.store(req_id, std::memory_order_release);
+
+    const QString key = QString::fromStdString(file_path);
     if (QPixmap* cached = cover_cache_.object(key)) {
-        return *cached;
+        cover_lbl_->setPixmap(*cached);
+        return;
     }
 
-    auto bytes = extractCoverArtBytes(file_path);
-    QPixmap result = placeholder_pixmap_;
-    if (!bytes.empty()) {
-        QImage img;
-        if (img.loadFromData(bytes.data(), static_cast<int>(bytes.size()))) {
-            result = makeRoundedCover(QPixmap::fromImage(img), kCoverSize, kCoverRadius, dpr);
+    cover_lbl_->setPixmap(placeholder_pixmap_);
+    if (file_path.empty()) {
+        return;
+    }
+
+    QPointer<TrackHoverCard> self(this);
+    auto state = async_state_;
+    std::string path = file_path;
+
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [self, state, req_id, path = std::move(path), dpr]() mutable {
+            if (state->latest_request_id.load(std::memory_order_acquire) != req_id) {
+                return;
+            }
+
+            const auto bytes = extractCoverArtBytes(path);
+            QImage img;
+            if (!bytes.empty()) {
+                QImage decoded;
+                if (decoded.loadFromData(bytes.data(), static_cast<int>(bytes.size()))) {
+                    const int max_dim = std::max(1, static_cast<int>(std::llround(kCoverSize * dpr * 2.0)));
+                    if (decoded.width() > max_dim && decoded.height() > max_dim) {
+                        decoded = decoded.scaled(
+                            max_dim, max_dim, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+                    }
+                    img = std::move(decoded);
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target || state->latest_request_id.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+
+            QMetaObject::invokeMethod(
+                state->target,
+                [self, req_id, path = std::move(path), dpr, img = std::move(img)]() {
+                    if (!self) return;
+
+                    const bool dpr_matches = std::abs(self->placeholder_dpr_ - dpr) <= 0.01;
+                    const bool should_display =
+                        self->isVisible() && self->cover_request_id_ == req_id && self->last_path_ == path;
+                    if (!dpr_matches && !should_display) {
+                        return;
+                    }
+
+                    QPixmap result;
+                    if (!img.isNull()) {
+                        result = makeRoundedCover(QPixmap::fromImage(img), kCoverSize, kCoverRadius, dpr);
+                    } else {
+                        result = dpr_matches
+                            ? self->placeholder_pixmap_
+                            : makePlaceholderVinyl(kCoverSize, kCoverRadius, dpr);
+                    }
+
+                    if (dpr_matches) {
+                        self->cover_cache_.insert(QString::fromStdString(path), new QPixmap(result));
+                    }
+
+                    if (should_display) {
+                        self->cover_lbl_->setPixmap(result);
+                    }
+                },
+                Qt::QueuedConnection);
+        }));
+}
+
+void TrackHoverCard::populateTextFields(const TrackInfo& track) {
+    const int text_max_w = kCardWidth - kCoverSize - theme::kSpaceMd - theme::kSpaceMd - theme::kSpaceLg;
+    const int badge_text_max_w = std::max(60, text_max_w - 18);
+
+    QString title = QString::fromStdString(track.title.empty() ? "Unknown Title" : track.title);
+    QFontMetrics title_fm(title_lbl_->font());
+    title_lbl_->setText(elideTwoLines(title, title_fm, text_max_w));
+
+    QString artist = QString::fromStdString(track.artist.empty() ? "Unknown Artist" : track.artist);
+    QFontMetrics artist_fm(artist_lbl_->font());
+    artist_lbl_->setText(artist_fm.elidedText(artist, Qt::ElideRight, text_max_w));
+
+    std::string album_str = track.album.empty() ? "Unknown Album" : track.album;
+    if (!track.year.empty()) {
+        album_str += " (" + track.year + ")";
+    }
+    QFontMetrics album_fm(album_lbl_->font());
+    album_lbl_->setText(album_fm.elidedText(QString::fromStdString(album_str), Qt::ElideRight, text_max_w));
+
+    // Clean technical format pill (NO [HI-RES] badge)
+    std::string codec = track.codec;
+    if (codec.empty()) {
+        std::string ext = pathToUtf8(utf8Path(track.path).extension());
+        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        codec = ext.empty() ? "AUDIO" : ext;
+    }
+    std::string spec = track.formatSpec();
+    std::string fmt_line = (spec == codec) ? codec : (codec + " • " + spec);
+    QFontMetrics fmt_fm(format_lbl_->font());
+    format_lbl_->setText(fmt_fm.elidedText(QString::fromStdString(fmt_line), Qt::ElideRight, badge_text_max_w));
+
+    std::string dur_str = (track.duration > 0.0) ? formatSeconds(track.duration) : "--:--";
+    std::string details = formatChannelLayout(track.channels)
+        + " • " + dur_str
+        + " • " + formatFileSize(track.file_size);
+    QFontMetrics det_fm(details_lbl_->font());
+    details_lbl_->setText(det_fm.elidedText(QString::fromStdString(details), Qt::ElideRight, text_max_w));
+
+    std::string fname = pathToUtf8(utf8Path(track.path).filename());
+    QFontMetrics fn_fm(filename_lbl_->font());
+    filename_lbl_->setText(fn_fm.elidedText(QString::fromStdString(fname), Qt::ElideMiddle, text_max_w));
+}
+
+void TrackHoverCard::clampCurrentPosition() {
+    const int margin = std::max(2, theme::kSpaceSm - kShadowGutter);
+    if (QWidget* parent = parentWidget()) {
+        const int pw = parent->width();
+        const int ph = parent->height();
+        QPoint clamped(
+            std::clamp(last_local_pos_.x(), margin, std::max(margin, pw - width() - margin)),
+            std::clamp(last_local_pos_.y(), margin, std::max(margin, ph - height() - margin)));
+        if (clamped != last_local_pos_) {
+            last_local_pos_ = clamped;
+            move(parent->mapToGlobal(last_local_pos_));
+        }
+    } else if (QScreen* screen = QGuiApplication::screenAt(last_local_pos_)) {
+        const QRect avail = screen->availableGeometry();
+        QPoint clamped(
+            std::clamp(last_local_pos_.x(), avail.left() + margin,
+                       std::max(avail.left() + margin, avail.right() - width() - margin)),
+            std::clamp(last_local_pos_.y(), avail.top() + margin,
+                       std::max(avail.top() + margin, avail.bottom() - height() - margin)));
+        if (clamped != last_local_pos_) {
+            last_local_pos_ = clamped;
+            move(last_local_pos_);
         }
     }
-
-    cover_cache_.insert(key, new QPixmap(result));
-    return result;
 }
 
 void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_in_parent) {
-    const int text_max_w = kCardWidth - kCoverSize - theme::kSpaceMd - theme::kSpaceMd - theme::kSpaceLg;
-    const int badge_text_max_w = std::max(60, text_max_w - 18);
     const qreal dpr = parentWidget() ? parentWidget()->devicePixelRatioF() : devicePixelRatioF();
 
     if (last_path_ != track.path || !isVisible()) {
         last_path_ = track.path;
-        cover_lbl_->setPixmap(loadOrBuildCoverPixmap(track.path, dpr));
-
-        QString title = QString::fromStdString(track.title.empty() ? "Unknown Title" : track.title);
-        QFontMetrics title_fm(title_lbl_->font());
-        title_lbl_->setText(elideTwoLines(title, title_fm, text_max_w));
-
-        QString artist = QString::fromStdString(track.artist.empty() ? "Unknown Artist" : track.artist);
-        QFontMetrics artist_fm(artist_lbl_->font());
-        artist_lbl_->setText(artist_fm.elidedText(artist, Qt::ElideRight, text_max_w));
-
-        std::string album_str = track.album.empty() ? "Unknown Album" : track.album;
-        if (!track.year.empty()) {
-            album_str += " (" + track.year + ")";
-        }
-        QFontMetrics album_fm(album_lbl_->font());
-        album_lbl_->setText(album_fm.elidedText(QString::fromStdString(album_str), Qt::ElideRight, text_max_w));
-
-        // Clean technical format pill (NO [HI-RES] badge)
-        std::string codec = track.codec;
-        if (codec.empty()) {
-            std::string ext = pathToUtf8(utf8Path(track.path).extension());
-            if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
-            for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            codec = ext.empty() ? "AUDIO" : ext;
-        }
-        std::string spec = track.formatSpec();
-        std::string fmt_line = (spec == codec) ? codec : (codec + " • " + spec);
-        QFontMetrics fmt_fm(format_lbl_->font());
-        format_lbl_->setText(fmt_fm.elidedText(QString::fromStdString(fmt_line), Qt::ElideRight, badge_text_max_w));
-
-        std::string dur_str = (track.duration > 0.0) ? formatSeconds(track.duration) : "--:--";
-        std::string details = formatChannelLayout(track.channels)
-            + " • " + dur_str
-            + " • " + formatFileSize(track.file_size);
-        QFontMetrics det_fm(details_lbl_->font());
-        details_lbl_->setText(det_fm.elidedText(QString::fromStdString(details), Qt::ElideRight, text_max_w));
-
-        std::string fname = pathToUtf8(utf8Path(track.path).filename());
-        QFontMetrics fn_fm(filename_lbl_->font());
-        filename_lbl_->setText(fn_fm.elidedText(QString::fromStdString(fname), Qt::ElideMiddle, text_max_w));
-
+        requestCoverArt(track.path, dpr);
+        populateTextFields(track);
         adjustSize();
     }
 
@@ -336,6 +440,7 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         }
         local_pos.setX(std::clamp(local_pos.x(), margin, std::max(margin, pw - width() - margin)));
         local_pos.setY(std::clamp(local_pos.y(), margin, std::max(margin, ph - height() - margin)));
+        last_local_pos_ = local_pos;
         move(parent->mapToGlobal(local_pos));
     } else {
         if (QScreen* screen = QGuiApplication::screenAt(anchor_in_parent)) {
@@ -351,6 +456,7 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
             local_pos.setY(std::clamp(local_pos.y(), avail.top() + margin,
                                       std::max(avail.top() + margin, avail.bottom() - height() - margin)));
         }
+        last_local_pos_ = local_pos;
         move(local_pos);
     }
 
@@ -359,7 +465,18 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
     }
 }
 
+void TrackHoverCard::updateTrackMetadata(const TrackInfo& track) {
+    if (!isVisible() || last_path_ != track.path) {
+        return;
+    }
+    populateTextFields(track);
+    adjustSize();
+    clampCurrentPosition();
+}
+
 void TrackHoverCard::hideCard() {
+    const uint64_t next = ++cover_request_id_;
+    async_state_->latest_request_id.store(next, std::memory_order_release);
     if (isVisible()) {
         hide();
     }
