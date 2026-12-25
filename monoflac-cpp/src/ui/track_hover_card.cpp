@@ -20,6 +20,7 @@
 #include <QSizePolicy>
 #include <QVBoxLayout>
 
+#include "core/fs_utf8.hpp"
 #include "ui/theme.hpp"
 
 namespace monoflac {
@@ -296,7 +297,7 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         // Clean technical format pill (NO [HI-RES] badge)
         std::string codec = track.codec;
         if (codec.empty()) {
-            std::string ext = std::filesystem::path(track.path).extension().string();
+            std::string ext = pathToUtf8(utf8Path(track.path).extension());
             if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
             for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             codec = ext.empty() ? "AUDIO" : ext;
@@ -313,7 +314,7 @@ void TrackHoverCard::showForTrack(const TrackInfo& track, const QPoint& anchor_i
         QFontMetrics det_fm(details_lbl_->font());
         details_lbl_->setText(det_fm.elidedText(QString::fromStdString(details), Qt::ElideRight, text_max_w));
 
-        std::string fname = std::filesystem::path(track.path).filename().string();
+        std::string fname = pathToUtf8(utf8Path(track.path).filename());
         QFontMetrics fn_fm(filename_lbl_->font());
         filename_lbl_->setText(fn_fm.elidedText(QString::fromStdString(fname), Qt::ElideMiddle, text_max_w));
 

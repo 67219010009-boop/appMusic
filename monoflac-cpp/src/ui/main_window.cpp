@@ -33,6 +33,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "core/fs_utf8.hpp"
 #include "core/lrc_parser.hpp"
 #include "core/metadata.hpp"
 #include "ui/icons.hpp"
@@ -50,11 +51,12 @@ QFrame* makeVDivider(QWidget* parent) {
     return f;
 }
 
+#ifdef MONOFLAC_ENABLE_MPRIS
 QString writeMprisCoverArtUrl(const std::string& audio_path) {
     if (audio_path.empty()) return {};
     namespace fs = std::filesystem;
     std::error_code ec;
-    auto fsize = fs::is_regular_file(audio_path, ec) ? fs::file_size(audio_path, ec) : 0;
+    auto fsize = fs::is_regular_file(utf8Path(audio_path), ec) ? fs::file_size(utf8Path(audio_path), ec) : 0;
     if (ec) fsize = 0;
 
     QByteArray key_input = QByteArray::fromStdString(audio_path) + ':' + QByteArray::number(static_cast<qulonglong>(fsize));
@@ -106,6 +108,7 @@ QString writeMprisCoverArtUrl(const std::string& audio_path) {
     }
     return QUrl::fromLocalFile(final_path).toString();
 }
+#endif
 
 QFrame* makeHDivider(QWidget* parent) {
     auto* f = new QFrame(parent);
@@ -691,7 +694,7 @@ void MainWindow::buildUi() {
         TrackInfo& track = list[row];
         if (track.codec.empty() || track.file_size <= 0) {
             std::error_code ec;
-            if (std::filesystem::is_regular_file(track.path, ec)) {
+            if (std::filesystem::is_regular_file(utf8Path(track.path), ec)) {
                 TrackInfo probed = extractTrackInfo(track.path);
                 if (track.codec.empty()) track.codec = probed.codec;
                 if (track.year.empty()) track.year = probed.year;
@@ -1674,9 +1677,9 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
 
     TrackInfo& track = list[index];
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(track.path, ec)) {
+    if (!std::filesystem::is_regular_file(utf8Path(track.path), ec)) {
         setNowPlayingText(
-            QStringLiteral("Missing file: ") + QString::fromStdString(std::filesystem::path(track.path).filename().string()),
+            QStringLiteral("Missing file: ") + QString::fromStdString(pathToUtf8(utf8Path(track.path).filename())),
             true);
         return false;
     }
@@ -1721,7 +1724,11 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
     }
 
     if (mpris_) {
+#ifdef MONOFLAC_ENABLE_MPRIS
         QString art_url = writeMprisCoverArtUrl(track.path);
+#else
+        QString art_url;
+#endif
         mpris_->updateMetadata(
             QString::fromStdString(track.title),
             QString::fromStdString(track.artist),

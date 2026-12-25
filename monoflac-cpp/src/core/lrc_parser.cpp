@@ -1,4 +1,5 @@
 #include "core/lrc_parser.hpp"
+#include "core/fs_utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -507,7 +508,7 @@ std::vector<LyricLine> loadLyricsForAudioFile(
     namespace fs = std::filesystem;
     if (!audio_path.empty()) {
         std::error_code ec;
-        fs::path p(audio_path);
+        fs::path p = utf8Path(audio_path);
         fs::path lrc_path = p;
         lrc_path.replace_extension(".lrc");
         if (fs::is_regular_file(lrc_path, ec)) {

@@ -10,6 +10,7 @@
 
 #include "core/audio_engine.hpp"
 #include "core/equalizer.hpp"
+#include "core/fs_utf8.hpp"
 #include "core/lrc_parser.hpp"
 #include "core/metadata.hpp"
 #include "core/playlist_store.hpp"
@@ -30,7 +31,7 @@ std::string writeTestWavFile(const std::string& path, int duration_sec, int samp
     const uint32_t byte_rate = sample_rate * channels * (bits / 8);
     const uint16_t block_align = channels * (bits / 8);
 
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(utf8Path(path), std::ios::binary);
     auto w16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
     auto w32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
 
@@ -202,7 +203,7 @@ void testAppleMusicEnhancedLrcAndSubtitles() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / "monoflac_lyrics_settings_test";
     fs::remove_all(tmp_dir);
-    PlaylistStore store(tmp_dir.string());
+    PlaylistStore store(pathToUtf8(tmp_dir));
     AppSettings s;
     s.lyrics_show_romaji = false;
     s.lyrics_show_th = true;
@@ -222,7 +223,7 @@ void testMultiSelectMoveRemoveAndClipboardRoundTrip() {
     fs::path tmp_dir = fs::temp_directory_path() / "monoflac_multiselect_test";
     fs::remove_all(tmp_dir);
 
-    PlaylistStore store(tmp_dir.string());
+    PlaylistStore store(pathToUtf8(tmp_dir));
     std::vector<TrackInfo> initial;
     for (const char* name : {"A", "B", "C", "D", "E"}) {
         TrackInfo t;
@@ -405,24 +406,24 @@ void testCoverArtExtractionAndSiblingFallback() {
         out.write(reinterpret_cast<const char*>(flac.data()), static_cast<std::streamsize>(flac.size()));
     }
 
-    auto extracted = extractCoverArtBytes(embedded_flac.string());
+    auto extracted = extractCoverArtBytes(pathToUtf8(embedded_flac));
     assert(extracted == kTinyPng);
 
     // 2. Sibling folder fallback (Folder.PNG) when audio file has no embedded art
     fs::path sub = dir / "album_folder";
     fs::create_directories(sub);
     fs::path wav_file = sub / "track.wav";
-    writeTestWavFile(wav_file.string(), 1, 44100);
+    writeTestWavFile(pathToUtf8(wav_file), 1, 44100);
     fs::path cover_file = sub / "Folder.PNG";
     {
         std::ofstream out(cover_file, std::ios::binary);
         out.write(reinterpret_cast<const char*>(kTinyPng.data()), static_cast<std::streamsize>(kTinyPng.size()));
     }
-    auto sibling_art = extractCoverArtBytes(wav_file.string());
+    auto sibling_art = extractCoverArtBytes(pathToUtf8(wav_file));
     assert(sibling_art == kTinyPng);
 
     // 3. No art & nonexistent file return empty cleanly
-    assert(extractCoverArtBytes((dir / "does_not_exist.flac").string()).empty());
+    assert(extractCoverArtBytes(pathToUtf8(dir / "does_not_exist.flac")).empty());
 
     fs::remove_all(dir);
     std::cout << "[PASS] testCoverArtExtractionAndSiblingFallback\n";
@@ -430,8 +431,9 @@ void testCoverArtExtractionAndSiblingFallback() {
 
 void testPlaylistStoreReorderAndPersistence() {
     namespace fs = std::filesystem;
-    std::string tmp_dir = (fs::temp_directory_path() / "monoflac_cpp_test").string();
-    fs::remove_all(tmp_dir);
+    fs::path tmp_dir_path = fs::temp_directory_path() / "monoflac_cpp_test";
+    std::string tmp_dir = pathToUtf8(tmp_dir_path);
+    fs::remove_all(tmp_dir_path);
 
     {
         PlaylistStore store(tmp_dir);
@@ -506,7 +508,7 @@ void testPlaylistStoreReorderAndPersistence() {
         assert(s2.output_label == "DAC (JM6PRO_2)");
     }
 
-    fs::remove_all(tmp_dir);
+    fs::remove_all(tmp_dir_path);
     std::cout << "[PASS] testPlaylistStoreReorderAndPersistence\n";
 }
 
@@ -536,6 +538,16 @@ void testClipboardPathParsing() {
     assert(p3.size() == 2);
     assert(p3[0] == "/tmp/track1.flac");
     assert(p3[1] == "/tmp/track 2.flac");
+
+    // 4. Windows file:///C:/... URI with Japanese UTF-8, drive paths, and UNC paths
+    auto p4 = parseClipboardPaths(
+        {"file:///C:/Music/1.03.%20%E8%A8%80%E3%81%A3%E3%81%A6%E3%80%82.flac"},
+        "",
+        "C:\\Music\\track.flac\n\\\\server\\share\\song.flac\n");
+    assert(p4.size() == 3);
+    assert(p4[0] == "C:/Music/1.03. 言って。.flac");
+    assert(p4[1] == "C:\\Music\\track.flac");
+    assert(p4[2] == "\\\\server\\share\\song.flac");
 
     std::cout << "[PASS] testClipboardPathParsing\n";
 }
@@ -571,7 +583,8 @@ void testPipeWireSinkParsing() {
 
 void testAudioEngineRealSeekWhilePlayingAndPaused() {
     namespace fs = std::filesystem;
-    std::string wav_path = (fs::temp_directory_path() / "monoflac_seek_test.wav").string();
+    fs::path wav_fs_path = fs::temp_directory_path() / "monoflac_seek_test.wav";
+    std::string wav_path = pathToUtf8(wav_fs_path);
     writeTestWavFile(wav_path, 5, 44100);
 
     AudioEngine engine;
@@ -631,7 +644,7 @@ void testAudioEngineRealSeekWhilePlayingAndPaused() {
 
     engine.stop();
     assert(engine.state() == PlaybackState::Stopped);
-    fs::remove(wav_path);
+    fs::remove(wav_fs_path);
     std::cout << "[PASS] testAudioEngineRealSeekWhilePlayingAndPaused\n";
 }
 

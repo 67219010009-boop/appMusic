@@ -1,4 +1,5 @@
 #include "core/metadata.hpp"
+#include "core/fs_utf8.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -44,8 +45,7 @@ bool isSupportedAudioFile(const std::string& path) {
     static const std::set<std::string> kExts = {
         ".flac", ".wav", ".wave", ".ogg", ".oga", ".mp3", ".m4a", ".opus", ".alac", ".ape", ".wv"
     };
-    namespace fs = std::filesystem;
-    std::string ext = toLower(fs::path(path).extension().string());
+    std::string ext = toLower(pathToUtf8(utf8Path(path).extension()));
     return kExts.count(ext) > 0;
 }
 
@@ -71,7 +71,7 @@ std::string TrackInfo::formatSpec() const {
     }
 
     if (res.empty()) {
-        std::string ext = std::filesystem::path(path).extension().string();
+        std::string ext = pathToUtf8(utf8Path(path).extension());
         if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
         std::transform(ext.begin(), ext.end(), ext.begin(),
             [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -82,18 +82,19 @@ std::string TrackInfo::formatSpec() const {
 
 TrackInfo extractTrackInfo(const std::string& file_path) {
     namespace fs = std::filesystem;
+    const fs::path fp = utf8Path(file_path);
     TrackInfo info;
     info.path = file_path;
-    info.title = fs::path(file_path).stem().string();
+    info.title = pathToUtf8(fp.stem());
     info.artist = "Unknown Artist";
     info.album = "Unknown Album";
 
     std::error_code ec;
-    if (!fs::is_regular_file(file_path, ec)) {
-        info.title = fs::path(file_path).filename().string();
+    if (!fs::is_regular_file(fp, ec)) {
+        info.title = pathToUtf8(fp.filename());
         return info;
     }
-    info.file_size = static_cast<int64_t>(fs::file_size(file_path, ec));
+    info.file_size = static_cast<int64_t>(fs::file_size(fp, ec));
 
     AVFormatContext* fmt_ctx = nullptr;
     if (avformat_open_input(&fmt_ctx, file_path.c_str(), nullptr, nullptr) == 0) {
@@ -168,7 +169,7 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
     }
 
     if (info.codec.empty()) {
-        std::string ext = fs::path(file_path).extension().string();
+        std::string ext = pathToUtf8(fp.extension());
         if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
         std::transform(ext.begin(), ext.end(), ext.begin(),
             [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -195,7 +196,7 @@ uint32_t readBe32(const uint8_t* p) {
 
 // Fast pure-C++ FLAC Type 6 PICTURE block extractor (fallback if FFmpeg skips header-only/unusual FLACs)
 std::vector<uint8_t> extractFlacPictureBlock(const std::string& file_path) {
-    std::ifstream f(file_path, std::ios::binary);
+    std::ifstream f(utf8Path(file_path), std::ios::binary);
     if (!f) return {};
 
     char magic[4] = {};
@@ -258,7 +259,7 @@ std::vector<uint8_t> extractFlacPictureBlock(const std::string& file_path) {
 std::vector<uint8_t> findSiblingCoverArt(const std::string& audio_path) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path dir = fs::path(audio_path).parent_path();
+    fs::path dir = utf8Path(audio_path).parent_path();
     if (dir.empty()) dir = ".";
     if (!fs::is_directory(dir, ec)) return {};
 
@@ -275,9 +276,9 @@ std::vector<uint8_t> findSiblingCoverArt(const std::string& audio_path) {
          it.increment(ec)) {
         std::error_code entry_ec;
         if (!it->is_regular_file(entry_ec) || entry_ec) continue;
-        std::string ext = toLower(it->path().extension().string());
+        std::string ext = toLower(pathToUtf8(it->path().extension()));
         if (!kImgExts.count(ext)) continue;
-        std::string stem = toLower(it->path().stem().string());
+        std::string stem = toLower(pathToUtf8(it->path().stem()));
         for (int i = 0; i < static_cast<int>(kNames.size()); ++i) {
             if (stem == kNames[i] && i < best_rank) {
                 best_rank = i;
@@ -305,7 +306,7 @@ std::vector<uint8_t> findSiblingCoverArt(const std::string& audio_path) {
 std::vector<uint8_t> extractCoverArtBytes(const std::string& file_path) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (file_path.empty() || !fs::is_regular_file(file_path, ec)) {
+    if (file_path.empty() || !fs::is_regular_file(utf8Path(file_path), ec)) {
         return {};
     }
 
@@ -349,17 +350,18 @@ std::vector<std::string> scanPathsRecursively(const std::vector<std::string>& pa
     std::vector<std::string> found;
     std::error_code ec;
     for (const auto& p : paths) {
-        if (fs::is_regular_file(p, ec)) {
+        fs::path fp = utf8Path(p);
+        if (fs::is_regular_file(fp, ec)) {
             if (isSupportedAudioFile(p)) {
-                found.push_back(fs::absolute(p, ec).string());
+                found.push_back(pathToUtf8(fs::absolute(fp, ec)));
             }
-        } else if (fs::is_directory(p, ec)) {
+        } else if (fs::is_directory(fp, ec)) {
             std::vector<std::string> dir_files;
-            for (const auto& entry : fs::recursive_directory_iterator(p, fs::directory_options::skip_permission_denied, ec)) {
+            for (const auto& entry : fs::recursive_directory_iterator(fp, fs::directory_options::skip_permission_denied, ec)) {
                 if (entry.is_regular_file(ec)) {
-                    std::string fp = fs::absolute(entry.path(), ec).string();
-                    if (isSupportedAudioFile(fp)) {
-                        dir_files.push_back(fp);
+                    std::string abs_utf8 = pathToUtf8(fs::absolute(entry.path(), ec));
+                    if (isSupportedAudioFile(abs_utf8)) {
+                        dir_files.push_back(std::move(abs_utf8));
                     }
                 }
             }
@@ -459,9 +461,23 @@ std::string normalizeClipboardLine(const std::string& raw) {
             rest = rest.substr(9);
         }
         if (rest.empty() || rest[0] != '/') return "";
-        return percentDecodeUtf8(rest);
+        std::string decoded = percentDecodeUtf8(rest);
+        // Strip leading '/' before Windows drive letter: "/C:/Music/..." -> "C:/Music/..."
+        if (decoded.size() >= 3 && decoded[0] == '/' &&
+            std::isalpha(static_cast<unsigned char>(decoded[1])) && decoded[2] == ':') {
+            decoded.erase(0, 1);
+        }
+        return decoded;
     }
     if (!line.empty() && line[0] == '/') {
+        return line;
+    }
+    // Windows drive paths ("C:\..." or "C:/...") and UNC paths ("\\server\...")
+    if (line.size() >= 3 && std::isalpha(static_cast<unsigned char>(line[0])) &&
+        line[1] == ':' && (line[2] == '\\' || line[2] == '/')) {
+        return line;
+    }
+    if (line.size() >= 3 && line[0] == '\\' && line[1] == '\\') {
         return line;
     }
     return "";

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/fs_utf8.hpp"
 #include "ui/main_window.hpp"
 #include "ui/theme.hpp"
 
@@ -39,7 +40,7 @@ int main(int argc, char* argv[]) {
              std::string("monoflac.png"),
              home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/scalable/apps/monoflac.svg"),
              home_dir.empty() ? std::string() : (home_dir + "/.local/share/icons/hicolor/128x128/apps/monoflac.png")}) {
-        if (!icon_path.empty() && std::filesystem::is_regular_file(icon_path, ec)) {
+        if (!icon_path.empty() && std::filesystem::is_regular_file(monoflac::utf8Path(icon_path), ec)) {
             QIcon candidate(QString::fromStdString(icon_path));
             if (!candidate.pixmap(QSize(64, 64)).isNull()) {
                 app.setWindowIcon(candidate);
@@ -54,10 +55,11 @@ int main(int argc, char* argv[]) {
 
     monoflac::MainWindow win;
 
-    if (argc > 1) {
+    const QStringList cli_args = QCoreApplication::arguments();
+    if (cli_args.size() > 1) {
         std::vector<std::string> paths;
-        for (int i = 1; i < argc; ++i) {
-            QString arg = QString::fromLocal8Bit(argv[i]);
+        for (int i = 1; i < cli_args.size(); ++i) {
+            const QString& arg = cli_args[i];
             std::string resolved;
             if (arg.startsWith(QStringLiteral("file://"))) {
                 QUrl u(arg);
@@ -65,7 +67,7 @@ int main(int argc, char* argv[]) {
             } else {
                 resolved = arg.toStdString();
             }
-            if (!resolved.empty() && std::filesystem::exists(resolved, ec)) {
+            if (!resolved.empty() && std::filesystem::exists(monoflac::utf8Path(resolved), ec)) {
                 paths.emplace_back(std::move(resolved));
             }
         }

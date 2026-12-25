@@ -14,7 +14,7 @@ MOC ?= $(shell \
 PKGS := Qt6Widgets Qt6DBus libavformat libavcodec libswresample libavutil alsa
 CORE_PKGS := Qt6Core libavformat libavcodec libswresample libavutil alsa
 
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -fPIC -Isrc $(shell pkg-config --cflags $(PKGS))
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -fPIC -DMONOFLAC_ENABLE_MPRIS -Isrc $(shell pkg-config --cflags $(PKGS))
 LDFLAGS := $(shell pkg-config --libs $(PKGS)) -lpthread
 
 BUILD_DIR := build
@@ -49,7 +49,7 @@ $(TARGET): $(OBJS)
 
 $(BUILD_DIR)/moc_%.cpp: src/%.hpp
 	@mkdir -p $(dir $@)
-	$(MOC) $< -o $@
+	$(MOC) -DMONOFLAC_ENABLE_MPRIS $< -o $@
 
 $(BUILD_DIR)/%.o: src/%.cpp
 	@mkdir -p $(dir $@)

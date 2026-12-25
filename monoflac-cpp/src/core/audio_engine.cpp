@@ -6,12 +6,37 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <regex>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <mmreg.h>
+#include <propsys.h>
+#include <initguid.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <ksmedia.h>
+#ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+#define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
+#else
 #include <alsa/asoundlib.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -31,6 +56,7 @@ std::string toLowerStr(std::string s) {
     return s;
 }
 
+#ifndef _WIN32
 bool openAlsaPcm(
     snd_pcm_t** handle,
     const std::string& device,
@@ -145,6 +171,265 @@ bool writeAlsaFramesChunked(
     }
     return true;
 }
+#else  // _WIN32 (Native Windows WASAPI Core Audio Backend)
+
+std::string wideToUtf8(const wchar_t* wstr) {
+    if (!wstr || wstr[0] == L'\0') return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return "";
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), len);
+    return out;
+}
+
+DWORD channelMaskForCount(int channels) {
+    switch (channels) {
+        case 1: return SPEAKER_FRONT_CENTER;
+        case 2: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+        case 4: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+        case 6: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
+                       SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+        case 8: return SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
+                       SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT |
+                       SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+        default: return 0;
+    }
+}
+
+WAVEFORMATEXTENSIBLE makeFloatWaveFormat(unsigned int sample_rate, int channels) {
+    WAVEFORMATEXTENSIBLE wfx{};
+    wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wfx.Format.nChannels = static_cast<WORD>(channels);
+    wfx.Format.nSamplesPerSec = sample_rate;
+    wfx.Format.wBitsPerSample = 32;
+    wfx.Format.nBlockAlign = static_cast<WORD>(channels * 4);
+    wfx.Format.nAvgBytesPerSec = sample_rate * static_cast<DWORD>(wfx.Format.nBlockAlign);
+    wfx.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    wfx.Samples.wValidBitsPerSample = 32;
+    wfx.dwChannelMask = channelMaskForCount(channels);
+    wfx.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    return wfx;
+}
+
+struct WasapiOut {
+    bool com_inited = false;
+    IMMDevice* device = nullptr;
+    IAudioClient* client = nullptr;
+    IAudioRenderClient* render = nullptr;
+    UINT32 buffer_frames = 0;
+    bool started = false;
+
+    bool isOpen() const { return client != nullptr && render != nullptr; }
+
+    bool open(const std::string& dev_spec, unsigned int desired_rate, int desired_channels,
+              unsigned int& out_rate, int& out_channels) {
+        close();
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr)) {
+            com_inited = true;
+        } else if (hr != RPC_E_CHANGED_MODE) {
+            return false;
+        }
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        hr = CoCreateInstance(
+            CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+            IID_IMMDeviceEnumerator, reinterpret_cast<void**>(&enumerator));
+        if (FAILED(hr) || !enumerator) {
+            close();
+            return false;
+        }
+
+        if (dev_spec.rfind("wasapi:", 0) == 0 && dev_spec.size() > 7) {
+            std::wstring wid = utf8ToWide(dev_spec.substr(7));
+            hr = enumerator->GetDevice(wid.c_str(), &device);
+        } else {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        }
+        enumerator->Release();
+        if (FAILED(hr) || !device) {
+            close();
+            return false;
+        }
+
+        hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+        if (FAILED(hr) || !client) {
+            close();
+            return false;
+        }
+
+        constexpr REFERENCE_TIME kBufferDuration = 1200000;  // 120 ms in 100-ns units
+        constexpr DWORD kAutoConvertFlags =
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+        WAVEFORMATEXTENSIBLE wfx = makeFloatWaveFormat(desired_rate, desired_channels);
+        hr = client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            kAutoConvertFlags,
+            kBufferDuration,
+            0,
+            reinterpret_cast<const WAVEFORMATEX*>(&wfx),
+            nullptr);
+
+        if (SUCCEEDED(hr)) {
+            out_rate = desired_rate;
+            out_channels = desired_channels;
+        } else {
+            // Fallback to endpoint mix format rate/channels (FFmpeg SwrContext resamples cleanly)
+            WAVEFORMATEX* mix = nullptr;
+            if (FAILED(client->GetMixFormat(&mix)) || !mix) {
+                close();
+                return false;
+            }
+            unsigned int mix_rate = mix->nSamplesPerSec > 0 ? mix->nSamplesPerSec : 48000;
+            int mix_ch = mix->nChannels > 0 ? static_cast<int>(mix->nChannels) : 2;
+            CoTaskMemFree(mix);
+
+            WAVEFORMATEXTENSIBLE mix_wfx = makeFloatWaveFormat(mix_rate, mix_ch);
+            hr = client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                kAutoConvertFlags,
+                kBufferDuration,
+                0,
+                reinterpret_cast<const WAVEFORMATEX*>(&mix_wfx),
+                nullptr);
+            if (FAILED(hr)) {
+                close();
+                return false;
+            }
+            out_rate = mix_rate;
+            out_channels = mix_ch;
+        }
+
+        if (FAILED(client->GetBufferSize(&buffer_frames)) || buffer_frames == 0) {
+            close();
+            return false;
+        }
+
+        hr = client->GetService(IID_IAudioRenderClient, reinterpret_cast<void**>(&render));
+        if (FAILED(hr) || !render) {
+            close();
+            return false;
+        }
+
+        if (FAILED(client->Start())) {
+            close();
+            return false;
+        }
+        started = true;
+        return true;
+    }
+
+    bool writeFramesChunked(
+        const float* interleaved_f32,
+        size_t num_frames,
+        int channels,
+        const std::atomic<bool>& interrupt1,
+        const std::atomic<bool>& interrupt2,
+        const std::atomic<bool>& interrupt3) {
+        if (!isOpen()) return false;
+        const size_t frame_bytes = static_cast<size_t>(channels) * sizeof(float);
+        size_t offset = 0;
+
+        while (offset < num_frames) {
+            if (interrupt1.load() || interrupt2.load() || interrupt3.load()) {
+                return true;
+            }
+            UINT32 padding = 0;
+            HRESULT hr = client->GetCurrentPadding(&padding);
+            if (FAILED(hr)) return false;
+
+            UINT32 avail = (buffer_frames > padding) ? (buffer_frames - padding) : 0;
+            if (avail == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+            }
+
+            UINT32 chunk = static_cast<UINT32>(std::min<size_t>(num_frames - offset, avail));
+            BYTE* dst = nullptr;
+            hr = render->GetBuffer(chunk, &dst);
+            if (FAILED(hr) || !dst) return false;
+
+            std::memcpy(dst, interleaved_f32 + offset * static_cast<size_t>(channels),
+                        static_cast<size_t>(chunk) * frame_bytes);
+            hr = render->ReleaseBuffer(chunk, 0);
+            if (FAILED(hr)) return false;
+
+            offset += chunk;
+        }
+        return true;
+    }
+
+    void dropAndPrepare() {
+        if (!client) return;
+        const bool was_started = started;
+        if (was_started) {
+            client->Stop();
+        }
+        client->Reset();
+        if (was_started) {
+            started = SUCCEEDED(client->Start());
+        }
+    }
+
+    void pause() {
+        if (!client) return;
+        client->Stop();
+        client->Reset();
+        started = false;
+    }
+
+    void resume() {
+        if (!client || started) return;
+        if (SUCCEEDED(client->Start())) {
+            started = true;
+        }
+    }
+
+    void drain() {
+        if (!client || !started) return;
+        for (int i = 0; i < 30; ++i) {
+            UINT32 padding = 0;
+            if (FAILED(client->GetCurrentPadding(&padding)) || padding == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    void close(bool should_drain = false) {
+        if (client) {
+            if (should_drain) drain();
+            client->Stop();
+            started = false;
+        }
+        if (render) {
+            render->Release();
+            render = nullptr;
+        }
+        if (client) {
+            client->Release();
+            client = nullptr;
+        }
+        if (device) {
+            device->Release();
+            device = nullptr;
+        }
+        buffer_frames = 0;
+        if (com_inited) {
+            CoUninitialize();
+            com_inited = false;
+        }
+    }
+};
+#endif  // _WIN32
 
 bool performFfmpegSeek(
     AVFormatContext* fmt_ctx,
@@ -212,6 +497,7 @@ std::string makeShortDeviceLabel(const std::string& desc, bool is_dac) {
     return clean;
 }
 
+#ifndef _WIN32
 std::string runPactlListSinks() {
     FILE* pipe = popen("LC_ALL=C pactl list sinks 2>/dev/null", "r");
     if (!pipe) return "";
@@ -223,6 +509,7 @@ std::string runPactlListSinks() {
     pclose(pipe);
     return out;
 }
+#endif
 
 }  // namespace
 
@@ -294,6 +581,79 @@ std::vector<AudioDeviceInfo> parsePactlSinksOutput(const std::string& output) {
 
 std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
     std::vector<AudioDeviceInfo> devices;
+#ifdef _WIN32
+    devices.push_back({"default", "System Default (Auto)", "Auto", "", false, true, false});
+
+    bool com_inited = false;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        com_inited = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        return devices;
+    }
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    hr = CoCreateInstance(
+        CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL,
+        IID_IMMDeviceEnumerator, reinterpret_cast<void**>(&enumerator));
+    if (SUCCEEDED(hr) && enumerator) {
+        IMMDeviceCollection* collection = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) && collection) {
+            UINT count = 0;
+            collection->GetCount(&count);
+            std::vector<AudioDeviceInfo> dacs;
+            std::vector<AudioDeviceInfo> others;
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(collection->Item(i, &dev)) || !dev) continue;
+
+                LPWSTR wid = nullptr;
+                std::string id_utf8;
+                if (SUCCEEDED(dev->GetId(&wid)) && wid) {
+                    id_utf8 = wideToUtf8(wid);
+                    CoTaskMemFree(wid);
+                }
+
+                std::string friendly;
+                IPropertyStore* props = nullptr;
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                    PROPVARIANT var;
+                    PropVariantInit(&var);
+                    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var)) &&
+                        var.vt == VT_LPWSTR && var.pwszVal) {
+                        friendly = wideToUtf8(var.pwszVal);
+                    }
+                    PropVariantClear(&var);
+                    props->Release();
+                }
+                dev->Release();
+
+                if (id_utf8.empty()) continue;
+                if (friendly.empty()) friendly = id_utf8;
+
+                bool is_dac = looksLikeUsbDac(friendly);
+                AudioDeviceInfo info;
+                info.device = "wasapi:" + id_utf8;
+                info.name = (is_dac ? "[DAC] " : "[WASAPI] ") + friendly;
+                info.short_label = makeShortDeviceLabel(friendly, is_dac);
+                info.is_dac = is_dac;
+                info.is_default = false;
+                info.is_pipewire = false;
+                if (is_dac) dacs.push_back(std::move(info));
+                else others.push_back(std::move(info));
+            }
+            for (auto& d : dacs) devices.push_back(std::move(d));
+            for (auto& o : others) devices.push_back(std::move(o));
+            collection->Release();
+        }
+        enumerator->Release();
+    }
+
+    if (com_inited) {
+        CoUninitialize();
+    }
+    return devices;
+#else
     devices.push_back({"default", "System Default (Auto)", "Auto", "", false, true, true});
 
     // 1. Live PipeWire sinks (supports targeting USB DACs & internal outputs with zero EBUSY)
@@ -363,6 +723,7 @@ std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
     }
 
     return devices;
+#endif
 }
 
 AudioEngine::AudioEngine() = default;
@@ -544,7 +905,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     SwrContext* swr_ctx = nullptr;
     AVPacket* pkt = nullptr;
     AVFrame* frame = nullptr;
+#ifdef _WIN32
+    WasapiOut wasapi;
+#else
     snd_pcm_t* pcm = nullptr;
+#endif
     const bool use_null_sink = (device == "null");
 
     auto finishStopped = [&](bool fire_eos) {
@@ -570,6 +935,9 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     };
 
     auto cleanup = [&]() {
+#ifdef _WIN32
+        wasapi.close(!stop_requested_.load());
+#else
         if (pcm) {
             if (stop_requested_.load()) {
                 snd_pcm_drop(pcm);
@@ -579,6 +947,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             snd_pcm_close(pcm);
             pcm = nullptr;
         }
+#endif
         if (swr_ctx) swr_free(&swr_ctx);
         if (frame) av_frame_free(&frame);
         if (pkt) av_packet_free(&pkt);
@@ -634,11 +1003,42 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     duration_sec_.store(dur);
 
     const int src_rate = codec_ctx->sample_rate > 0 ? codec_ctx->sample_rate : 44100;
-    const int out_channels = codec_ctx->ch_layout.nb_channels > 0 ? codec_ctx->ch_layout.nb_channels : 2;
+    const int src_channels = codec_ctx->ch_layout.nb_channels > 0 ? codec_ctx->ch_layout.nb_channels : 2;
+    int out_channels = src_channels;
     unsigned int out_rate = static_cast<unsigned int>(src_rate);
+#ifndef _WIN32
     snd_pcm_format_t alsa_fmt = SND_PCM_FORMAT_FLOAT_LE;
+#endif
 
     if (!use_null_sink) {
+#ifdef _WIN32
+        bool opened = wasapi.open(device, out_rate, out_channels, out_rate, out_channels);
+        if (!opened) {
+            if (device != "default") {
+                out_rate = static_cast<unsigned int>(src_rate);
+                out_channels = src_channels;
+                if (!wasapi.open("default", out_rate, out_channels, out_rate, out_channels)) {
+                    cleanup();
+                    notifyError("Failed to open Windows WASAPI audio output");
+                    finishStopped(false);
+                    return;
+                }
+                bool is_current = (gen == playback_gen_.load() && !stop_requested_.load());
+                if (is_current) {
+                    {
+                        std::lock_guard<std::mutex> lock(device_mutex_);
+                        output_device_ = "default";
+                    }
+                    notifyOutputFallback("default");
+                }
+            } else {
+                cleanup();
+                notifyError("Failed to open Windows WASAPI audio output");
+                finishStopped(false);
+                return;
+            }
+        }
+#else
         bool opened = openAlsaPcm(&pcm, device, out_rate, static_cast<unsigned int>(out_channels), alsa_fmt);
 
         // If raw hw:X,Y failed (e.g. -EBUSY under PipeWire or format mismatch),
@@ -684,11 +1084,19 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 return;
             }
         }
+#endif
+    }
+
+    AVChannelLayout in_layout{};
+    if (codec_ctx->ch_layout.nb_channels > 0) {
+        av_channel_layout_copy(&in_layout, &codec_ctx->ch_layout);
+    } else {
+        av_channel_layout_default(&in_layout, src_channels);
     }
 
     AVChannelLayout out_layout{};
-    if (codec_ctx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&out_layout, &codec_ctx->ch_layout);
+    if (out_channels == in_layout.nb_channels) {
+        av_channel_layout_copy(&out_layout, &in_layout);
     } else {
         av_channel_layout_default(&out_layout, out_channels);
     }
@@ -696,14 +1104,16 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     if (swr_alloc_set_opts2(
             &swr_ctx,
             &out_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(out_rate),
-            &out_layout, codec_ctx->sample_fmt, src_rate,
+            &in_layout, codec_ctx->sample_fmt, src_rate,
             0, nullptr) < 0 || swr_init(swr_ctx) < 0) {
+        av_channel_layout_uninit(&in_layout);
         av_channel_layout_uninit(&out_layout);
         cleanup();
         notifyError("Failed to initialize audio converter");
         finishStopped(false);
         return;
     }
+    av_channel_layout_uninit(&in_layout);
     av_channel_layout_uninit(&out_layout);
 
     double current_pos_sec = 0.0;
@@ -720,8 +1130,10 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     frame = av_frame_alloc();
 
     std::vector<float> pcm_buf;
+#ifndef _WIN32
     std::vector<int32_t> s32_buf;
     std::vector<int16_t> s16_buf;
+#endif
 
     const double tb = av_q2d(stream->time_base);
     const int64_t stream_start = (stream->start_time != AV_NOPTS_VALUE) ? stream->start_time : 0;
@@ -804,12 +1216,21 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                         });
                     }
                 } else {
+#ifdef _WIN32
+                    if (!wasapi.writeFramesChunked(
+                            pcm_buf.data(), n_frames, out_channels,
+                            stop_requested_, pause_requested_, seek_requested_)) {
+                        stop_requested_.store(true);
+                        return false;
+                    }
+#else
                     if (!writeAlsaFramesChunked(
                             pcm, pcm_buf.data(), n_frames, out_channels, alsa_fmt, s32_buf, s16_buf,
                             stop_requested_, pause_requested_, seek_requested_)) {
                         stop_requested_.store(true);
                         return false;
                     }
+#endif
                 }
 
                 current_pos_sec += static_cast<double>(n_frames) / static_cast<double>(out_rate);
@@ -838,10 +1259,14 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 has_pending_pkt = false;
             }
             performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, seek_target);
+#ifdef _WIN32
+            wasapi.dropAndPrepare();
+#else
             if (pcm) {
                 snd_pcm_drop(pcm);
                 snd_pcm_prepare(pcm);
             }
+#endif
             eq_.resetFilterState();
             current_pos_sec = seek_target;
             discard_until_sec = seek_target;
@@ -851,7 +1276,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
 
         // Handle pause cleanly under pause_mutex_ (zero lost wakeups)
         if (pause_requested_.load()) {
+#ifdef _WIN32
+            wasapi.pause();
+#else
             if (pcm) snd_pcm_drop(pcm);
+#endif
             {
                 std::unique_lock<std::mutex> lock(pause_mutex_);
                 pause_cv_.wait(lock, [&]() {
@@ -860,7 +1289,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             }
             if (stop_requested_.load()) break;
             if (seek_requested_.load()) continue;
+#ifdef _WIN32
+            wasapi.resume();
+#else
             if (pcm) snd_pcm_prepare(pcm);
+#endif
         }
 
         // Always drain any buffered frames in decoder first (prevents EAGAIN drop loop after pause)

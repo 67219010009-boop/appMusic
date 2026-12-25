@@ -1,14 +1,17 @@
 #include "core/playlist_store.hpp"
+#include "core/fs_utf8.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 
+#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QStandardPaths>
 
 namespace monoflac {
 
@@ -16,22 +19,34 @@ std::string PlaylistStore::resolveConfigDir(const std::string& override_dir) {
     namespace fs = std::filesystem;
     if (!override_dir.empty()) {
         std::error_code ec;
-        fs::create_directories(override_dir, ec);
+        fs::create_directories(utf8Path(override_dir), ec);
         return override_dir;
     }
-    const char* home = std::getenv("HOME");
     std::vector<std::string> candidates;
+#ifdef _WIN32
+    QString app_cfg = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (!app_cfg.isEmpty()) {
+        candidates.push_back(app_cfg.toStdString());
+    }
+    const char* appdata = std::getenv("APPDATA");
+    if (appdata && appdata[0] != '\0') {
+        candidates.push_back(std::string(appdata) + "/MonoFLAC");
+    }
+    candidates.push_back((QDir::tempPath() + QStringLiteral("/monoflac")).toStdString());
+#else
+    const char* home = std::getenv("HOME");
     if (home && home[0] != '\0') {
         candidates.push_back(std::string(home) + "/.config/monoflac");
     }
     candidates.push_back("/tmp/monoflac");
+#endif
 
     for (const auto& dir : candidates) {
         std::error_code ec;
-        fs::create_directories(dir, ec);
+        fs::create_directories(utf8Path(dir), ec);
         if (!ec) return dir;
     }
-    return "/tmp";
+    return QDir::tempPath().toStdString();
 }
 
 PlaylistStore::PlaylistStore(const std::string& config_dir)

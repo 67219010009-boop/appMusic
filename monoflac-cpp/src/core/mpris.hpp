@@ -2,14 +2,19 @@
 
 #include <functional>
 
-#include <QDBusAbstractAdaptor>
-#include <QDBusObjectPath>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
 
+#ifdef MONOFLAC_ENABLE_MPRIS
+#include <QDBusAbstractAdaptor>
+#include <QDBusObjectPath>
+#endif
+
 namespace monoflac {
+
+#ifdef MONOFLAC_ENABLE_MPRIS
 
 class MprisRootAdaptor : public QDBusAbstractAdaptor {
     Q_OBJECT
@@ -92,6 +97,8 @@ signals:
     void Seeked(qlonglong Position);
 };
 
+#endif  // MONOFLAC_ENABLE_MPRIS
+
 class MprisService : public QObject {
     Q_OBJECT
 
@@ -129,7 +136,7 @@ signals:
     void previousRequested();
     void seekRequested(double offset_sec);
     void setPositionRequested(double position_sec);
-    void volumeChangeRequested(double vol);
+    void volumeChangeRequested(double volume);
     void loopStatusChangeRequested(const QString& status);
     void shuffleChangeRequested(bool enabled);
     void raiseRequested();
@@ -138,14 +145,16 @@ signals:
 private:
     void emitPropertiesChanged(const QVariantMap& changed);
 
+    bool registered_ = false;
+#ifdef MONOFLAC_ENABLE_MPRIS
     MprisPlayerAdaptor* player_adaptor_ = nullptr;
+#endif
     std::function<double()> position_provider_;
     QString playback_status_ = QStringLiteral("Stopped");
     double volume_ = 1.0;
     QString loop_status_ = QStringLiteral("Playlist");
     bool shuffle_ = false;
     QVariantMap metadata_;
-    bool registered_ = false;
 };
 
 }  // namespace monoflac

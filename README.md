@@ -1,11 +1,6 @@
 # MonoFLAC / appMusic
 
-A minimalist, high-fidelity lossless FLAC audio player engineered for audiophiles. Built with a refined studio dark aesthetic, true bit-perfect bypass when EQ is off, and direct PipeWire/ALSA DAC routing.
-
-Contains:
-1. **Desktop Edition — Native C++20 / Qt6 (`monoflac-cpp/`)** *(recommended)* — FFmpeg decoding, 64-bit 10-band EQ, Apple Music-style syllable-synced lyrics, MPRIS2, Wayland/X11.
-2. **Legacy Desktop Edition (`monoflac/`)** — Original Python / GTK prototype.
-3. **Mobile Edition (`android-app/`)** — Native Kotlin, Jetpack Compose, Media3 ExoPlayer, Bit-Perfect USB DAC mode.
+A minimalist, high-fidelity lossless FLAC audio player engineered for audiophiles — built in native **C++20 + Qt6 + FFmpeg** for **Linux** (ALSA / PipeWire) and **Windows** (native WASAPI).
 
 ---
 
@@ -13,17 +8,22 @@ Contains:
 
 ```
 appMusic/
-├── monoflac-cpp/                  # Primary Desktop App (C++20 / Qt6 / FFmpeg / ALSA)
-│   ├── Makefile                   # Cross-distro build, test & Wofi/desktop install
+├── monoflac-cpp/                  # Native Desktop App (C++20 / Qt6 / FFmpeg)
+│   ├── Makefile                   # Linux cross-distro build, test & desktop install
+│   ├── CMakeLists.txt             # Cross-platform CMake build (Windows & Linux)
+│   ├── assets/
+│   │   ├── monoflac.ico           # Windows executable icon
+│   │   └── monoflac.rc            # Windows resource script
 │   ├── src/
-│   │   ├── main.cpp               # App entry point & CLI file opening
+│   │   ├── main.cpp               # Entry point & Unicode CLI file opening
 │   │   ├── core/
-│   │   │   ├── audio_engine.*     # Native-rate FFmpeg decode + ALSA/PipeWire DAC routing
+│   │   │   ├── audio_engine.*     # FFmpeg decode + ALSA/PipeWire (Linux) & WASAPI (Windows)
 │   │   │   ├── equalizer.*        # 64-bit float 10-band RBJ biquad EQ (bit-perfect bypass)
+│   │   │   ├── fs_utf8.hpp        # Cross-platform UTF-8 filesystem path helpers
 │   │   │   ├── lrc_parser.*       # Syllable ELRC + Romaji / Thai / English sidecar parser
 │   │   │   ├── metadata.*         # FFmpeg tags, embedded/sibling cover art, clipboard parser
 │   │   │   ├── playlist_store.*   # Multi-playlist & settings JSON persistence
-│   │   │   └── mpris.*            # MPRIS2 D-Bus media keys & artwork integration
+│   │   │   └── mpris.*            # MPRIS2 D-Bus media keys (Linux; no-op stub on Windows)
 │   │   └── ui/
 │   │       ├── main_window.*      # Audacious-inspired layout, shortcuts, DAC menu
 │   │       ├── lyrics_view.*      # 60 FPS Apple Music-style lyrics & immersive split view
@@ -34,17 +34,20 @@ appMusic/
 │   │       └── theme.hpp          # Studio Dark palette & QSS
 │   └── tests/test_core.cpp        # C++ core unit tests (10 suites)
 │
+├── .github/workflows/
+│   └── build-windows.yml          # Automated Windows x86_64 CI build & Release packaging
 ├── MonoFLAC-linux-x86_64          # Prebuilt Arch Linux x86_64 binary
-├── monoflac/                      # Legacy Python/GTK desktop app
-└── android-app/                   # Mobile Android App (Kotlin / Jetpack Compose)
+├── monoflac.svg / monoflac.png    # Application icons
+└── monoflac.desktop               # Linux desktop launcher entry
 ```
 
 ---
 
 ## Features
 
-### 1. Desktop Linux Edition (`monoflac-cpp/`)
-- **Native Lossless Playback:** In-process FFmpeg decoding (`FLAC`, `WAV`, `MP3`, `M4A`, `OGG`, `Opus`) at native sample rate (up to 24-bit/192kHz) with ALSA & PipeWire (`pipewire:NODE=...`) DAC routing.
+- **Native Lossless Playback:** In-process FFmpeg decoding (`FLAC`, `WAV`, `MP3`, `M4A`, `OGG`, `Opus`) at native sample rate (up to 24-bit/192kHz).
+  - **Linux:** Direct ALSA & PipeWire (`pipewire:NODE=...`) USB DAC routing.
+  - **Windows:** Native WASAPI Core Audio render endpoints & USB DAC enumeration (`wasapi:<id>`) with automatic mix-format fallback.
 - **64-bit 10-Band Equalizer:** RBJ peaking biquad filters with preamp and soft-limiter. Automatically runs true **bit-perfect bypass** when OFF or flat.
 - **Apple Music-Style Lyrics:**
   - 60 FPS syllable-by-syllable feathered karaoke sweep & gentle float-up (`<mm:ss.xxx>` Enhanced LRC).
@@ -57,16 +60,34 @@ appMusic/
   - **`Select` toggle button (`Ctrl+B`)**: OFF for instant drag-reorder & double-click track switching; ON for rubber-band drag selection without holding modifiers (blocks accidental track switching).
   - `Ctrl+A`, `Shift+Click`, `Ctrl+Click`, `Ctrl+C` (exports `text/uri-list`, `x-special/gnome-copied-files`, and `text/plain` so tracks paste or drag directly into **Audacious** or file managers), `Delete` for multi-track removal.
 - **Track Hover Card:** HiDPI floating card displaying album art, artist, album, year, codec, bit-depth/kHz/kbps, channels, duration, and file size.
-- **Desktop Integration:** MPRIS2 media keys (`Qt6DBus`), `.desktop` entry & scalable SVG icon for Wofi/Rofi/app launchers, zero Discord RPC.
-
-### 2. Mobile Android Edition (`android-app/`)
-- **True Bit-Perfect USB DAC Mode:** Detects attached USB audio DACs, requests USB device permission, sets preferred audio device, and activates Android 14 `MIXER_BEHAVIOR_BIT_PERFECT`.
-- **Dedicated Volume Step Controls:** Tactile `[-]` and `[+]` buttons and hardware volume key interception.
-- **Persistent Playlist, Embedded FLAC Lyrics & Art, Auto-Matching `.lrc`, Track About Dialog, and Lock Screen `MediaSessionService`.**
+- **Desktop Integration:** MPRIS2 media keys on Linux (`Qt6DBus`), `.desktop` entry & scalable SVG icon for Wofi/Rofi/app launchers, native UTF-8 Unicode file support on Windows & Linux.
 
 ---
 
 ## Building and Installing
+
+### Windows (x86_64)
+
+#### Option 1: Download Prebuilt Portable ZIP (Recommended)
+1. Download `MonoFLAC-windows-x86_64.zip` from [GitHub Releases](https://github.com/67219010009-boop/appMusic/releases) or the latest run in [GitHub Actions](https://github.com/67219010009-boop/appMusic/actions).
+2. Extract the ZIP folder and run **`MonoFLAC.exe`** (all required Qt6 and FFmpeg DLLs are bundled — no installation required).
+
+#### Option 2: Build from Source on Windows (MSYS2 UCRT64)
+Open the **MSYS2 UCRT64** shell:
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake \
+  mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-pkgconf \
+  mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-svg \
+  mingw-w64-ucrt-x86_64-ffmpeg
+git clone https://github.com/67219010009-boop/appMusic.git
+cd appMusic
+cmake -S monoflac-cpp -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win --parallel
+./build-win/test_core.exe
+./build-win/MonoFLAC.exe
+```
+
+---
 
 ### Linux Desktop (`monoflac-cpp/`)
 
@@ -110,7 +131,9 @@ make test && make && make install
 
 > `make install` installs `~/.local/bin/monoflac`, `~/.local/share/applications/monoflac.desktop`, and the SVG icon. Make sure `~/.local/bin` is in your `$PATH`.
 
-### Keyboard Shortcuts
+---
+
+## Keyboard Shortcuts
 | Key | Action |
 |---|---|
 | `Space` | Play / Pause |
@@ -123,10 +146,3 @@ make test && make && make install
 | `Ctrl + V` | Paste audio files into playlist |
 | `Delete` | Remove selected track(s) |
 | `F1` | Open About & Shortcuts |
-
-### Android Mobile
-```bash
-cd android-app
-./gradlew testDebugUnitTest
-./gradlew assembleDebug
-```
