@@ -1,0 +1,107 @@
+name: Build Windows (x86_64)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'monoflac-cpp/**'
+      - '.github/workflows/build-windows.yml'
+      - 'monoflac.png'
+      - 'monoflac.svg'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (MSYS2 UCRT64 + Qt6 + FFmpeg + WASAPI)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p
+            cmake:p
+            ninja:p
+            pkgconf:p
+            qt6-base:p
+            qt6-svg:p
+            ffmpeg:p
+
+      - name: Configure & Build MonoFLAC.exe
+        run: |
+          cmake -S monoflac-cpp -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win --parallel
+
+      - name: Run C++ Core Unit Tests
+        run: |
+          ./build-win/test_core.exe
+
+      - name: Package Portable Windows Bundle
+        run: |
+          set -euo pipefail
+          PKG_DIR="MonoFLAC-windows-x86_64"
+          rm -rf "$PKG_DIR" MonoFLAC-windows-x86_64.zip
+          mkdir -p "$PKG_DIR"
+
+          cp build-win/MonoFLAC.exe "$PKG_DIR/"
+          [ -f monoflac.svg ] && cp monoflac.svg "$PKG_DIR/"
+          [ -f monoflac.png ] && cp monoflac.png "$PKG_DIR/"
+
+          windeployqt6 --no-translations --no-compiler-runtime "$PKG_DIR/MonoFLAC.exe"
+
+          copy_deps() {
+            local target="$1"
+            ldd "$target" 2>/dev/null | awk '/\/ucrt64\/bin\// {print $3}' | while read -r dll; do
+              if [ -n "$dll" ] && [ -f "$dll" ]; then
+                local base
+                base="$(basename "$dll")"
+                if [ ! -f "$PKG_DIR/$base" ]; then
+                  cp "$dll" "$PKG_DIR/"
+                  copy_deps "$PKG_DIR/$base"
+                fi
+              fi
+            done
+          }
+
+          copy_deps "$PKG_DIR/MonoFLAC.exe"
+          find "$PKG_DIR" -name '*.dll' -print0 | while IFS= read -r -d '' plugin; do
+            copy_deps "$plugin"
+          done
+
+          ls -lh "$PKG_DIR/MonoFLAC.exe"
+          echo "Total bundled DLLs: $(find "$PKG_DIR" -maxdepth 1 -name '*.dll' | wc -l)"
+
+      - name: Create Release ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "MonoFLAC-windows-x86_64" -DestinationPath "MonoFLAC-windows-x86_64.zip" -Force
+          Get-Item "MonoFLAC-windows-x86_64.zip" | Select-Object Name, Length
+
+      - name: Upload Windows Portable Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonoFLAC-windows-x86_64
+          path: MonoFLAC-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Attach ZIP to GitHub Release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" "MonoFLAC-windows-x86_64.zip" --clobber
