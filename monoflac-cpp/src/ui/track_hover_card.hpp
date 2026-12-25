@@ -1,5 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+
 #include <QCache>
 #include <QLabel>
 #include <QPixmap>
@@ -20,17 +25,22 @@ class TrackHoverCard : public QWidget {
 
 public:
     explicit TrackHoverCard(QWidget* parent = nullptr);
+    ~TrackHoverCard() override;
 
     // anchor_in_parent is in parentWidget()'s local coordinate space so positioning
     // is 100% consistent across Wayland/Hyprland, X11, and multi-monitor layouts.
     void showForTrack(const TrackInfo& track, const QPoint& anchor_in_parent);
+    void updateTrackMetadata(const TrackInfo& track);
     void hideCard();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
-    QPixmap loadOrBuildCoverPixmap(const std::string& file_path, qreal dpr);
+    void ensurePlaceholderForDpr(qreal dpr);
+    void requestCoverArt(const std::string& file_path, qreal dpr);
+    void populateTextFields(const TrackInfo& track);
+    void clampCurrentPosition();
     static QPixmap makeRoundedCover(const QPixmap& src, int size, int radius, qreal dpr);
     static QPixmap makePlaceholderVinyl(int size, int radius, qreal dpr);
 
@@ -46,6 +56,9 @@ private:
     QPixmap placeholder_pixmap_;
     qreal placeholder_dpr_ = 0.0;
     std::string last_path_;
+    QPoint last_local_pos_;
+    uint64_t cover_request_id_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latest_request_id_;
 };
 
 }  // namespace monoflac
