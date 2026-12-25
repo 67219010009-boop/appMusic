@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <random>
+#include <utility>
 
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QCryptographicHash>
 #include <QDialog>
 #include <QDir>
@@ -25,11 +27,17 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMetaObject>
 #include <QMimeData>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QRunnable>
 #include <QShortcut>
 #include <QSizePolicy>
 #include <QStandardPaths>
 #include <QStyle>
+#include <QTextEdit>
+#include <QThreadPool>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -52,7 +60,10 @@ QFrame* makeVDivider(QWidget* parent) {
 }
 
 #ifdef MONOFLAC_ENABLE_MPRIS
-QString writeMprisCoverArtUrl(const std::string& audio_path) {
+QString writeMprisCoverArtUrl(
+    const std::string& audio_path,
+    const std::vector<uint8_t>& pre_extracted_bytes = {},
+    uint64_t unique_token = 0) {
     if (audio_path.empty()) return {};
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -78,7 +89,10 @@ QString writeMprisCoverArtUrl(const std::string& audio_path) {
         }
     }
 
-    auto bytes = extractCoverArtBytes(audio_path);
+    std::vector<uint8_t> fetched_bytes;
+    const auto& bytes = pre_extracted_bytes.empty()
+        ? (fetched_bytes = extractCoverArtBytes(audio_path))
+        : pre_extracted_bytes;
     if (bytes.empty()) return {};
 
     QString ext = QStringLiteral(".jpg");
@@ -92,7 +106,7 @@ QString writeMprisCoverArtUrl(const std::string& audio_path) {
     }
 
     QString final_path = cache_dir.filePath(hash + ext);
-    QString tmp_path = final_path + QStringLiteral(".tmp");
+    QString tmp_path = final_path + QStringLiteral(".%1.tmp").arg(static_cast<qulonglong>(unique_token));
     QFile out(tmp_path);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
     qint64 written = out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<qint64>(bytes.size()));
@@ -104,6 +118,9 @@ QString writeMprisCoverArtUrl(const std::string& audio_path) {
     QFile::remove(final_path);
     if (!QFile::rename(tmp_path, final_path)) {
         QFile::remove(tmp_path);
+        if (QFile::exists(final_path)) {
+            return QUrl::fromLocalFile(final_path).toString();
+        }
         return {};
     }
     return QUrl::fromLocalFile(final_path).toString();
@@ -145,25 +162,50 @@ int mprisLoopToPlayMode(const QString& status) {
     return 1;
 }
 
+bool shouldIgnoreTransportShortcut() {
+    if (QApplication::activePopupWidget() != nullptr) {
+        return true;
+    }
+    QWidget* fw = QApplication::focusWidget();
+    if (!fw) {
+        return false;
+    }
+    return qobject_cast<QComboBox*>(fw) != nullptr ||
+           qobject_cast<QLineEdit*>(fw) != nullptr ||
+           qobject_cast<QAbstractSpinBox*>(fw) != nullptr ||
+           qobject_cast<QTextEdit*>(fw) != nullptr ||
+           qobject_cast<QPlainTextEdit*>(fw) != nullptr;
+}
+
 }  // namespace
 
-MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget* parent)
+    : QMainWindow(parent),
+      async_state_(std::make_shared<AsyncState>()) {
+    async_state_->target = this;
+
     setWindowTitle(QStringLiteral("MonoFLAC"));
-    resize(1020, 660);
     setMinimumSize(780, 480);
     setAcceptDrops(true);
 
     playing_playlist_ = store_.activePlaylistName();
 
-    // Restore saved volume, EQ, output device & lyrics subtitle prefs
+    // Restore saved volume, EQ, output device, playback mode, layout & lyrics subtitle prefs
     AppSettings settings = store_.loadSettings();
+    resize(std::max(780, settings.window_width), std::max(480, settings.window_height));
+
     pre_mute_vol_ = settings.volume > 0.0 ? settings.volume : 0.5;
     output_label_ = settings.output_label.empty() ? "Auto" : settings.output_label;
-    output_is_dac_ = (settings.output_device != "default" && !settings.output_device.empty()) ||
-                     (output_label_.find("DAC") != std::string::npos);
+    output_is_dac_ = settings.output_is_dac;
+    play_mode_ = std::clamp(settings.play_mode, 0, 2);
+    shuffle_mode_ = settings.shuffle_mode;
     lyrics_show_romaji_ = settings.lyrics_show_romaji;
     lyrics_show_th_ = settings.lyrics_show_th;
     lyrics_show_en_ = settings.lyrics_show_en;
+    saved_splitter_sizes_ = {
+        std::max(200, settings.splitter_left),
+        std::max(200, settings.splitter_right)
+    };
 
     engine_.setVolume(settings.volume);
     engine_.setOutputDevice(settings.output_device);
@@ -174,7 +216,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     buildUi();
     setupShortcuts();
 
+    // Apply restored panel visibility, toggle states, and splitter geometry
+    eq_panel_->setVisible(settings.eq_visible);
+    updateEqToggleUi(settings.eq_visible);
+    lyrics_view_->setVisible(settings.lyrics_visible);
+    updateLyricsToggleUi(settings.lyrics_visible);
+    splitter_->setSizes({saved_splitter_sizes_[0], saved_splitter_sizes_[1]});
+
     updateDacButtonUi(output_is_dac_);
+    updatePlayModeUi();
+    updateShuffleUi();
     const int initial_vol = static_cast<int>(std::llround(settings.volume * 100.0));
     {
         QSignalBlocker block_vol(vol_slider_);
@@ -191,53 +242,85 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     loadActivePlaylistTable();
 
     // Audio engine callbacks marshaled safely to Qt UI thread with generation guard
-    engine_.setOnEos([this]() {
+    auto state = async_state_;
+    QPointer<MainWindow> self(this);
+
+    engine_.setOnEos([state, self, this]() {
         const uint64_t gen = engine_.playbackGeneration();
-        QMetaObject::invokeMethod(this, [this, gen]() {
-            if (gen != engine_.playbackGeneration()) return;
-            if (play_mode_ == 2 && current_track_index_ >= 0) {
-                playTrackAtIndex(current_track_index_, playing_playlist_);
+        std::lock_guard<std::mutex> lock(state->invoke_mutex);
+        if (!state->target) return;
+        QMetaObject::invokeMethod(state->target, [self, gen]() {
+            MainWindow* win = self.data();
+            if (!win) return;
+            if (gen != win->engine_.playbackGeneration()) return;
+            if (win->play_mode_ == 2 && win->current_track_index_ >= 0) {
+                win->playTrackAtIndex(win->current_track_index_, win->playing_playlist_);
             } else {
-                playNext(true);
+                win->playNext(true);
             }
         }, Qt::QueuedConnection);
     });
 
-    engine_.setOnStateChanged([this](PlaybackState st) {
+    engine_.setOnStateChanged([state, self, this](PlaybackState st) {
         const uint64_t gen = engine_.playbackGeneration();
-        QMetaObject::invokeMethod(this, [this, st, gen]() {
-            if (gen != engine_.playbackGeneration()) return;
-            updatePlayPauseUi(st);
+        std::lock_guard<std::mutex> lock(state->invoke_mutex);
+        if (!state->target) return;
+        QMetaObject::invokeMethod(state->target, [self, st, gen]() {
+            MainWindow* win = self.data();
+            if (!win) return;
+            if (gen != win->engine_.playbackGeneration()) return;
+            win->updatePlayPauseUi(st);
             if (st == PlaybackState::Playing) {
-                if (!clock_timer_->isActive()) clock_timer_->start();
-                if (lyrics_view_) lyrics_view_->setPlaybackClock(engine_.position(), true);
-                if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
+                if (!win->clock_timer_->isActive()) win->clock_timer_->start();
+                if (win->lyrics_view_) win->lyrics_view_->setPlaybackClock(win->engine_.position(), true);
+                if (win->mpris_) win->mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
             } else if (st == PlaybackState::Paused) {
-                clock_timer_->stop();
-                if (lyrics_view_) lyrics_view_->setPlaybackClock(engine_.position(), false);
-                if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Paused"));
+                win->clock_timer_->stop();
+                if (win->lyrics_view_) win->lyrics_view_->setPlaybackClock(win->engine_.position(), false);
+                if (win->mpris_) win->mpris_->updatePlaybackStatus(QStringLiteral("Paused"));
             } else {
-                clock_timer_->stop();
-                if (lyrics_view_) lyrics_view_->setPlaybackClock(0.0, false);
-                if (mpris_) mpris_->updatePlaybackStatus(QStringLiteral("Stopped"));
+                win->clock_timer_->stop();
+                if (win->lyrics_view_) win->lyrics_view_->setPlaybackClock(0.0, false);
+                if (win->mpris_) win->mpris_->updatePlaybackStatus(QStringLiteral("Stopped"));
             }
         }, Qt::QueuedConnection);
     });
 
-    engine_.setOnError([this](const std::string& msg) {
-        QMetaObject::invokeMethod(this, [this, msg]() {
-            setNowPlayingText(QStringLiteral("Audio error: ") + QString::fromStdString(msg), true);
+    engine_.setOnTypedError([state, self, this](AudioErrorKind kind, const std::string& msg) {
+        const uint64_t gen = engine_.playbackGeneration();
+        std::lock_guard<std::mutex> lock(state->invoke_mutex);
+        if (!state->target) return;
+        QMetaObject::invokeMethod(state->target, [self, kind, msg, gen]() {
+            MainWindow* win = self.data();
+            if (!win) return;
+            if (gen != win->engine_.playbackGeneration()) return;
+            const QString err_text = QStringLiteral("Audio error: ") + QString::fromStdString(msg);
+            win->setNowPlayingText(err_text, true);
+            if (kind == AudioErrorKind::FileDecode) {
+                const int total = static_cast<int>(win->store_.tracks(win->playing_playlist_).size());
+                if (win->consecutive_error_skips_ < std::max(0, total - 1)) {
+                    ++win->consecutive_error_skips_;
+                    win->playNext(true);
+                } else {
+                    win->stopPlayback();
+                    win->setNowPlayingText(err_text, true);
+                }
+            }
         }, Qt::QueuedConnection);
     });
 
-    engine_.setOnOutputFallback([this](const std::string&) {
+    engine_.setOnOutputFallback([state, self, this](const std::string&) {
         const uint64_t gen = engine_.playbackGeneration();
-        QMetaObject::invokeMethod(this, [this, gen]() {
-            if (gen != engine_.playbackGeneration()) return;
-            output_label_ = "Auto";
-            output_is_dac_ = false;
-            updateDacButtonUi(false);
-            saveAllSettings();
+        std::lock_guard<std::mutex> lock(state->invoke_mutex);
+        if (!state->target) return;
+        QMetaObject::invokeMethod(state->target, [self, gen]() {
+            MainWindow* win = self.data();
+            if (!win) return;
+            if (gen != win->engine_.playbackGeneration()) return;
+            win->output_label_ = "Auto";
+            win->output_is_dac_ = false;
+            win->updateDacButtonUi(false);
+            win->saveAllSettings();
         }, Qt::QueuedConnection);
     });
 
@@ -278,6 +361,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         if (next_mode != play_mode_) {
             play_mode_ = next_mode;
             updatePlayModeUi();
+            saveAllSettings();
         }
         mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
     });
@@ -285,6 +369,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         if (enabled != shuffle_mode_) {
             shuffle_mode_ = enabled;
             updateShuffleUi();
+            saveAllSettings();
         }
         mpris_->updateShuffle(shuffle_mode_);
     });
@@ -305,6 +390,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
+    async_state_->alive.store(false, std::memory_order_release);
+    async_state_->latest_hover_probe_id.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(async_state_->invoke_mutex);
+        async_state_->target = nullptr;
+    }
     engine_.stop();
 }
 
@@ -442,6 +533,7 @@ void MainWindow::buildUi() {
         bool vis = !eq_panel_->isVisible();
         eq_panel_->setVisible(vis);
         updateEqToggleUi(vis);
+        saveAllSettings();
     });
     top_layout->addWidget(btn_eq_toggle_);
 
@@ -451,20 +543,33 @@ void MainWindow::buildUi() {
     btn_lrc_toggle_->setToolTip(QStringLiteral("Show / Hide Synced Lyrics"));
     connect(btn_lrc_toggle_, &QPushButton::clicked, this, [this]() {
         bool vis = !lyrics_view_->isVisible();
-        if (!vis && lyrics_view_->isExpanded()) {
-            lyrics_view_->setExpanded(false);
-            if (tab_bar_row_) tab_bar_row_->setVisible(true);
-            if (table_) table_->setVisible(true);
-            if (!saved_splitter_sizes_.empty()) {
-                QList<int> sizes;
-                for (int s : saved_splitter_sizes_) sizes.append(s);
-                splitter_->setSizes(sizes);
+        if (!vis) {
+            if (lyrics_view_->isExpanded()) {
+                lyrics_view_->setExpanded(false);
+                if (tab_bar_row_) tab_bar_row_->setVisible(true);
+                if (table_) table_->setVisible(true);
+                if (saved_splitter_sizes_.size() >= 2) {
+                    QList<int> sizes;
+                    for (int s : saved_splitter_sizes_) sizes.append(s);
+                    splitter_->setSizes(sizes);
+                } else {
+                    splitter_->setSizes({700, 320});
+                }
             } else {
-                splitter_->setSizes({700, 340});
+                const QList<int> sizes = splitter_->sizes();
+                if (sizes.size() >= 2 && sizes[0] > 0 && sizes[1] > 0) {
+                    saved_splitter_sizes_ = {sizes[0], sizes[1]};
+                }
             }
         }
         lyrics_view_->setVisible(vis);
+        if (vis && saved_splitter_sizes_.size() >= 2) {
+            QList<int> sizes;
+            for (int s : saved_splitter_sizes_) sizes.append(s);
+            splitter_->setSizes(sizes);
+        }
         updateLyricsToggleUi(vis);
+        saveAllSettings();
     });
     top_layout->addWidget(btn_lrc_toggle_);
 
@@ -607,6 +712,7 @@ void MainWindow::buildUi() {
         play_mode_ = (play_mode_ + 1) % 3;
         updatePlayModeUi();
         if (mpris_) mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
+        saveAllSettings();
     });
     actions_layout->addWidget(btn_play_mode_);
 
@@ -618,6 +724,7 @@ void MainWindow::buildUi() {
         shuffle_mode_ = !shuffle_mode_;
         updateShuffleUi();
         if (mpris_) mpris_->updateShuffle(shuffle_mode_);
+        saveAllSettings();
     });
     actions_layout->addWidget(btn_shuffle_);
 
@@ -669,6 +776,7 @@ void MainWindow::buildUi() {
     connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         table_->cancelHover();
         if (hover_card_) hover_card_->hideCard();
+        consecutive_error_skips_ = 0;
         playTrackAtIndex(row, store_.activePlaylistName());
     });
     connect(table_, &PlaylistTableWidget::rowMoved, this, &MainWindow::moveTrackInActivePlaylist);
@@ -686,31 +794,80 @@ void MainWindow::buildUi() {
             hover_card_->hideCard();
             return;
         }
-        auto& list = store_.tracksMut();
+        const std::string pl_name = store_.activePlaylistName();
+        const auto& list = store_.tracks(pl_name);
         if (row < 0 || row >= static_cast<int>(list.size())) {
             hover_card_->hideCard();
             return;
         }
-        TrackInfo& track = list[row];
-        if (track.codec.empty() || track.file_size <= 0) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(utf8Path(track.path), ec)) {
-                TrackInfo probed = extractTrackInfo(track.path);
-                if (track.codec.empty()) track.codec = probed.codec;
-                if (track.year.empty()) track.year = probed.year;
-                if (track.file_size <= 0) track.file_size = probed.file_size;
-                if (track.bitrate <= 0) track.bitrate = probed.bitrate;
-                if (track.sample_rate <= 0) track.sample_rate = probed.sample_rate;
-                if (track.bit_depth <= 0) track.bit_depth = probed.bit_depth;
-                if (probed.channels > 0) track.channels = probed.channels;
-                if (track.duration <= 0.0) track.duration = probed.duration;
-                if (track.album.empty() || track.album == "Unknown Album") track.album = probed.album;
-            }
-        }
+        const TrackInfo track = list[static_cast<size_t>(row)];
         QPoint anchor_in_window = table_->viewport()->mapTo(this, viewport_pos);
         hover_card_->showForTrack(track, anchor_in_window);
+
+        if (track.codec.empty() || track.file_size <= 0) {
+            const uint64_t probe_id = ++hover_probe_id_;
+            async_state_->latest_hover_probe_id.store(probe_id, std::memory_order_release);
+            QPointer<MainWindow> self(this);
+            auto state = async_state_;
+            std::string path = track.path;
+
+            QThreadPool::globalInstance()->start(QRunnable::create(
+                [self, state, probe_id, pl_name, path = std::move(path)]() mutable {
+                    if (!state->alive.load(std::memory_order_acquire) ||
+                        state->latest_hover_probe_id.load(std::memory_order_acquire) != probe_id) {
+                        return;
+                    }
+                    std::error_code ec;
+                    if (!std::filesystem::is_regular_file(utf8Path(path), ec)) {
+                        return;
+                    }
+                    TrackInfo probed = extractTrackInfo(path);
+
+                    std::lock_guard<std::mutex> lock(state->invoke_mutex);
+                    if (!state->target ||
+                        state->latest_hover_probe_id.load(std::memory_order_acquire) != probe_id) {
+                        return;
+                    }
+                    QMetaObject::invokeMethod(
+                        state->target,
+                        [self, probe_id, pl_name = std::move(pl_name), path = std::move(path),
+                         probed = std::move(probed)]() {
+                            MainWindow* win = self.data();
+                            if (!win) return;
+                            const auto names = win->store_.playlistNames();
+                            if (std::find(names.begin(), names.end(), pl_name) == names.end()) {
+                                return;
+                            }
+                            auto& tracks = win->store_.tracksMut(pl_name);
+                            TrackInfo* updated_track = nullptr;
+                            for (auto& t : tracks) {
+                                if (t.path == path) {
+                                    if (t.codec.empty()) t.codec = probed.codec;
+                                    if (t.year.empty()) t.year = probed.year;
+                                    if (t.file_size <= 0) t.file_size = probed.file_size;
+                                    if (t.bitrate <= 0) t.bitrate = probed.bitrate;
+                                    if (t.sample_rate <= 0) t.sample_rate = probed.sample_rate;
+                                    if (t.bit_depth <= 0) t.bit_depth = probed.bit_depth;
+                                    if (probed.channels > 0) t.channels = probed.channels;
+                                    if (t.duration <= 0.0) t.duration = probed.duration;
+                                    if (t.album.empty() || t.album == "Unknown Album") t.album = probed.album;
+                                    if (!updated_track) updated_track = &t;
+                                }
+                            }
+                            if (probe_id == win->hover_probe_id_ && win->hover_card_ && updated_track) {
+                                win->hover_card_->updateTrackMetadata(*updated_track);
+                            }
+                        },
+                        Qt::QueuedConnection);
+                }));
+        } else {
+            const uint64_t next_id = ++hover_probe_id_;
+            async_state_->latest_hover_probe_id.store(next_id, std::memory_order_release);
+        }
     });
     connect(table_, &PlaylistTableWidget::rowHoverCleared, this, [this]() {
+        const uint64_t next_id = ++hover_probe_id_;
+        async_state_->latest_hover_probe_id.store(next_id, std::memory_order_release);
         if (hover_card_) hover_card_->hideCard();
     });
 
@@ -819,8 +976,10 @@ void MainWindow::buildUi() {
         if (table_) table_->cancelHover();
         if (hover_card_) hover_card_->hideCard();
         if (expanded) {
-            saved_splitter_sizes_.clear();
-            for (int s : splitter_->sizes()) saved_splitter_sizes_.push_back(s);
+            const QList<int> sizes = splitter_->sizes();
+            if (sizes.size() >= 2 && sizes[0] > 0 && sizes[1] > 0) {
+                saved_splitter_sizes_ = {sizes[0], sizes[1]};
+            }
             if (tab_bar_row_) tab_bar_row_->setVisible(false);
             if (table_) table_->setVisible(false);
             lyrics_view_->setVisible(true);
@@ -828,17 +987,25 @@ void MainWindow::buildUi() {
         } else {
             if (tab_bar_row_) tab_bar_row_->setVisible(true);
             if (table_) table_->setVisible(true);
-            if (!saved_splitter_sizes_.empty()) {
+            if (saved_splitter_sizes_.size() >= 2) {
                 QList<int> sizes;
                 for (int s : saved_splitter_sizes_) sizes.append(s);
                 splitter_->setSizes(sizes);
             } else {
-                splitter_->setSizes({700, 340});
+                splitter_->setSizes({700, 320});
             }
         }
     });
     splitter_->addWidget(lyrics_view_);
     splitter_->setSizes({700, 320});
+    connect(splitter_, &QSplitter::splitterMoved, this, [this](int, int) {
+        if (!lyrics_view_ || (!lyrics_view_->isExpanded() && lyrics_view_->isVisible())) {
+            const QList<int> sizes = splitter_->sizes();
+            if (sizes.size() >= 2 && sizes[0] > 0 && sizes[1] > 0) {
+                saved_splitter_sizes_ = {sizes[0], sizes[1]};
+            }
+        }
+    });
 
     root->addWidget(splitter_, 1);
 
@@ -918,9 +1085,18 @@ void MainWindow::setupShortcuts() {
         connect(sc, &QShortcut::activated, this, fn);
     };
 
-    bind(QKeySequence(Qt::Key_Space), [this]() { togglePlayPause(); });
-    bind(QKeySequence(Qt::Key_Left), [this]() { seekRelative(-5.0); });
-    bind(QKeySequence(Qt::Key_Right), [this]() { seekRelative(5.0); });
+    bind(QKeySequence(Qt::Key_Space), [this]() {
+        if (shouldIgnoreTransportShortcut()) return;
+        togglePlayPause();
+    });
+    bind(QKeySequence(Qt::Key_Left), [this]() {
+        if (shouldIgnoreTransportShortcut()) return;
+        seekRelative(-5.0);
+    });
+    bind(QKeySequence(Qt::Key_Right), [this]() {
+        if (shouldIgnoreTransportShortcut()) return;
+        seekRelative(5.0);
+    });
     bind(QKeySequence(Qt::ALT | Qt::Key_Up), [this]() {
         int row = table_->currentRow();
         if (row > 0) moveTrackInActivePlaylist(row, row - 1);
@@ -967,9 +1143,18 @@ void MainWindow::refreshPlaylistTabs() {
 void MainWindow::loadActivePlaylistTable() {
     if (table_) table_->cancelHover();
     if (hover_card_) hover_card_->hideCard();
+
+    const std::string active_name = store_.activePlaylistName();
+    const bool same_playlist = (loaded_table_playlist_ == active_name);
+    const std::vector<int> prev_selected = (same_playlist && table_)
+        ? table_->selectedRowIndices()
+        : std::vector<int>{};
+    const int prev_current = (same_playlist && table_) ? table_->currentRow() : -1;
+
+    loaded_table_playlist_ = active_name;
     const auto& list = store_.tracks();
     table_->setRowCount(static_cast<int>(list.size()));
-    bool is_playing_pl = (store_.activePlaylistName() == playing_playlist_);
+    bool is_playing_pl = (active_name == playing_playlist_);
 
     const QColor c_primary = theme::textPrimary();
     const QColor c_secondary = theme::textSecondary();
@@ -1021,15 +1206,84 @@ void MainWindow::loadActivePlaylistTable() {
         }
     }
 
-    if (is_playing_pl && current_track_index_ >= 0 && current_track_index_ < table_->rowCount()) {
-        table_->selectRow(current_track_index_);
+    if (table_->selectionModel()) {
+        const int row_count = table_->rowCount();
+        table_->selectionModel()->clearSelection();
+        if (same_playlist && row_count > 0) {
+            for (int r : prev_selected) {
+                if (r >= 0 && r < row_count) {
+                    QItemSelection sel(
+                        table_->model()->index(r, 0),
+                        table_->model()->index(r, table_->columnCount() - 1));
+                    table_->selectionModel()->select(sel, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+                }
+            }
+            if (prev_current >= 0 && prev_current < row_count) {
+                table_->setCurrentCell(prev_current, 0, QItemSelectionModel::NoUpdate);
+            }
+        } else {
+            table_->setCurrentCell(-1, -1);
+        }
     }
     updateTrackCountLabel();
     updateTrackActionStates();
 }
 
+void MainWindow::updateActiveTrackRowVisuals(int old_row, int new_row) {
+    if (!table_) return;
+    const int row_count = table_->rowCount();
+    const QColor c_primary = theme::textPrimary();
+    const QColor c_secondary = theme::textSecondary();
+    const QColor c_muted = theme::textMuted();
+    const QColor c_accent = theme::accent();
+    const QColor c_accent_hover = theme::accentHover();
+    const qreal icon_dpr = std::max<qreal>(2.0, devicePixelRatioF());
+
+    auto styleRow = [&](int row, bool is_active) {
+        if (row < 0 || row >= row_count) return;
+
+        table_->removeCellWidget(row, 0);
+        if (auto* num_item = table_->item(row, 0)) {
+            num_item->setText(is_active ? QString() : QString::asprintf("%02d", row + 1));
+            if (!is_active) {
+                num_item->setForeground(c_muted);
+            }
+        }
+        if (auto* title_item = table_->item(row, 1)) {
+            title_item->setForeground(is_active ? c_accent : c_primary);
+            QFont f = title_item->font();
+            f.setBold(is_active);
+            title_item->setFont(f);
+        }
+        if (auto* artist_item = table_->item(row, 2)) {
+            artist_item->setForeground(is_active ? c_primary : c_secondary);
+        }
+        if (auto* time_item = table_->item(row, 3)) {
+            time_item->setForeground(is_active ? c_accent_hover : c_muted);
+        }
+        if (is_active) {
+            auto* indicator = new QLabel(table_);
+            indicator->setAlignment(Qt::AlignCenter);
+            indicator->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            indicator->setPixmap(icons::pixmap(IconId::NowPlaying, 14, c_accent, icon_dpr));
+            table_->setCellWidget(row, 0, indicator);
+        }
+    };
+
+    if (old_row >= 0 && old_row != new_row) {
+        styleRow(old_row, false);
+    }
+    if (new_row >= 0) {
+        styleRow(new_row, true);
+    }
+}
+
 void MainWindow::updateTrackCountLabel() {
     if (!lbl_track_count_) return;
+    if (active_scans_ > 0) {
+        lbl_track_count_->setText(QStringLiteral("Scanning..."));
+        return;
+    }
     const size_t total = store_.tracks().size();
     const size_t sel = table_ ? table_->selectedRowIndices().size() : 0;
     if (sel > 1) {
@@ -1206,9 +1460,35 @@ void MainWindow::saveAllSettings() {
     s.eq_enabled = eq.enabled;
     s.eq_preamp = eq.preamp_db;
     s.eq_bands = eq.bands;
-    s.eq_preset = eq_panel_->presetName();
+    s.eq_preset = eq_panel_ ? eq_panel_->presetName() : "Flat";
     s.output_device = engine_.outputDevice();
     s.output_label = output_label_;
+    s.output_is_dac = output_is_dac_;
+    s.play_mode = std::clamp(play_mode_, 0, 2);
+    s.shuffle_mode = shuffle_mode_;
+
+    const QRect geom = (isMaximized() || isFullScreen()) ? normalGeometry() : geometry();
+    const int win_w = geom.isValid() && geom.width() > 0 ? geom.width() : width();
+    const int win_h = geom.isValid() && geom.height() > 0 ? geom.height() : height();
+    s.window_width = std::max(780, win_w);
+    s.window_height = std::max(480, win_h);
+    s.eq_visible = eq_panel_ ? eq_panel_->isVisible() : false;
+    s.lyrics_visible = lyrics_view_ ? lyrics_view_->isVisible() : false;
+
+    int split_left = (saved_splitter_sizes_.size() >= 2 && saved_splitter_sizes_[0] >= 200)
+        ? saved_splitter_sizes_[0] : 700;
+    int split_right = (saved_splitter_sizes_.size() >= 2 && saved_splitter_sizes_[1] >= 200)
+        ? saved_splitter_sizes_[1] : 320;
+    if (splitter_ && (!lyrics_view_ || !lyrics_view_->isExpanded())) {
+        const QList<int> sizes = splitter_->sizes();
+        if (sizes.size() >= 2 && sizes[0] > 0 && sizes[1] > 0) {
+            split_left = std::max(200, sizes[0]);
+            split_right = std::max(200, sizes[1]);
+        }
+    }
+    s.splitter_left = split_left;
+    s.splitter_right = split_right;
+
     s.lyrics_show_romaji = lyrics_show_romaji_;
     s.lyrics_show_th = lyrics_show_th_;
     s.lyrics_show_en = lyrics_show_en_;
@@ -1387,6 +1667,7 @@ void MainWindow::confirmDeletePlaylist() {
     store_.removePlaylist(cur);
     if (was_playing) {
         playing_playlist_ = store_.activePlaylistName();
+        shuffle_queue_.invalidate();
     }
     refreshPlaylistTabs();
     loadActivePlaylistTable();
@@ -1493,28 +1774,81 @@ void MainWindow::showAboutDialog() {
 }
 
 void MainWindow::addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play) {
-    int end_row = static_cast<int>(store_.tracks(store_.activePlaylistName()).size());
-    insertPathsAtRow(paths, end_row, auto_play);
+    insertPathsAtRow(paths, -1, auto_play);
 }
 
 void MainWindow::insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play) {
-    std::string active = store_.activePlaylistName();
-    int total_before = static_cast<int>(store_.tracks(active).size());
-    int clamped_row = std::clamp(insert_row, 0, total_before);
-    int added = store_.insertPathsAt(active, clamped_row, paths);
-    if (added > 0) {
-        if (active == playing_playlist_) {
-            current_track_index_ = PlaylistStore::remapIndexAfterInsert(current_track_index_, clamped_row, added);
-        }
-        loadActivePlaylistTable();
-        if (clamped_row < table_->rowCount()) {
-            table_->selectRow(clamped_row);
-        }
-        store_.save();
-        if (auto_play || (!engine_.isPlaying() && current_track_index_ < 0)) {
-            playTrackAtIndex(clamped_row, active);
-        }
-    }
+    if (paths.empty()) return;
+
+    const std::string target_pl = store_.activePlaylistName();
+    ++active_scans_;
+    if (copy_feedback_timer_) copy_feedback_timer_->stop();
+    updateTrackCountLabel();
+
+    QPointer<MainWindow> self(this);
+    auto state = async_state_;
+    std::vector<std::string> scan_paths = paths;
+
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [self, state, target_pl, insert_row, auto_play, scan_paths = std::move(scan_paths)]() mutable {
+            if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            const auto files = scanPathsRecursively(scan_paths);
+            std::vector<TrackInfo> extracted;
+            extracted.reserve(files.size());
+            for (const auto& f : files) {
+                if (!state->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                extracted.push_back(extractTrackInfo(f));
+            }
+
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target) return;
+            QMetaObject::invokeMethod(
+                state->target,
+                [self, target_pl = std::move(target_pl), insert_row, auto_play,
+                 extracted = std::move(extracted)]() {
+                    MainWindow* win = self.data();
+                    if (!win) return;
+                    win->active_scans_ = std::max(0, win->active_scans_ - 1);
+
+                    const auto names = win->store_.playlistNames();
+                    const bool pl_exists =
+                        std::find(names.begin(), names.end(), target_pl) != names.end();
+
+                    if (pl_exists && !extracted.empty()) {
+                        const int total_before = static_cast<int>(win->store_.tracks(target_pl).size());
+                        const int clamped_row = (insert_row < 0)
+                            ? total_before
+                            : std::clamp(insert_row, 0, total_before);
+                        const int added = win->store_.insertTracksAt(target_pl, clamped_row, extracted);
+                        if (added > 0) {
+                            if (target_pl == win->playing_playlist_) {
+                                win->current_track_index_ = PlaylistStore::remapIndexAfterInsert(
+                                    win->current_track_index_, clamped_row, added);
+                                win->shuffle_queue_.invalidate();
+                            }
+                            if (target_pl == win->store_.activePlaylistName()) {
+                                const bool had_selection =
+                                    win->table_ && !win->table_->selectedRowIndices().empty();
+                                win->loadActivePlaylistTable();
+                                if (!had_selection && win->table_ && clamped_row < win->table_->rowCount()) {
+                                    win->table_->selectRow(clamped_row);
+                                }
+                            }
+                            win->store_.save();
+                            if (auto_play || (!win->engine_.isPlaying() && win->current_track_index_ < 0)) {
+                                win->consecutive_error_skips_ = 0;
+                                win->playTrackAtIndex(clamped_row, target_pl);
+                            }
+                        }
+                    }
+                    win->updateTrackCountLabel();
+                },
+                Qt::QueuedConnection);
+        }));
 }
 
 void MainWindow::selectAllTracks() {
@@ -1592,10 +1926,7 @@ void MainWindow::pasteFromClipboard(int insert_row) {
     auto paths = parseClipboardPaths(urls, gnome_files, plain_text);
     if (paths.empty()) return;
 
-    int target_row = (insert_row >= 0)
-        ? insert_row
-        : static_cast<int>(store_.tracks(store_.activePlaylistName()).size());
-    insertPathsAtRow(paths, target_row, false);
+    insertPathsAtRow(paths, insert_row, false);
 }
 
 void MainWindow::moveTrackInActivePlaylist(int from_row, int to_row) {
@@ -1604,6 +1935,7 @@ void MainWindow::moveTrackInActivePlaylist(int from_row, int to_row) {
 
     if (active == playing_playlist_) {
         current_track_index_ = PlaylistStore::remapIndexAfterMove(current_track_index_, from_row, to_row);
+        shuffle_queue_.invalidate();
     }
 
     loadActivePlaylistTable();
@@ -1622,6 +1954,7 @@ void MainWindow::moveTracksInActivePlaylist(const QList<int>& rows, int insert_r
 
     if (active == playing_playlist_) {
         current_track_index_ = PlaylistStore::remapIndexAfterMultiMove(current_track_index_, vec, insert_row);
+        shuffle_queue_.invalidate();
     }
 
     loadActivePlaylistTable();
@@ -1658,6 +1991,9 @@ void MainWindow::removeSelectedTrack() {
     }
 
     if (store_.removeTracks(active, rows) <= 0) return;
+    if (active == playing_playlist_) {
+        shuffle_queue_.invalidate();
+    }
 
     loadActivePlaylistTable();
     if (table_->rowCount() > 0) {
@@ -1670,12 +2006,12 @@ void MainWindow::removeSelectedTrack() {
     updateTrackActionStates();
 }
 
-bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
+bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, bool sync_shuffle_history) {
     std::string target_pl = playlist_name.empty() ? store_.activePlaylistName() : playlist_name;
     auto& list = store_.tracksMut(target_pl);
     if (index < 0 || index >= static_cast<int>(list.size())) return false;
 
-    TrackInfo& track = list[index];
+    const TrackInfo track = list[static_cast<size_t>(index)];
     std::error_code ec;
     if (!std::filesystem::is_regular_file(utf8Path(track.path), ec)) {
         setNowPlayingText(
@@ -1684,13 +2020,23 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
         return false;
     }
 
-    playing_playlist_ = target_pl;
-    current_track_index_ = index;
-    known_track_duration_ = track.duration;
-
     if (!engine_.load(track.path, true, 0.0)) {
         setNowPlayingText(QStringLiteral("Error loading track"), true);
         return false;
+    }
+
+    const uint64_t gen = engine_.playbackGeneration();
+    const bool switched_playlist = (target_pl != playing_playlist_);
+    const int prev_active_row = (playing_playlist_ == store_.activePlaylistName()) ? current_track_index_ : -1;
+
+    playing_playlist_ = target_pl;
+    current_track_index_ = index;
+    known_track_duration_ = track.duration;
+    if (switched_playlist) {
+        shuffle_queue_.invalidate();
+    }
+    if (sync_shuffle_history) {
+        shuffle_queue_.setCurrent(index, static_cast<int>(list.size()));
     }
 
     QString spec = QString::fromStdString(track.formatSpec());
@@ -1701,44 +2047,120 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name) {
     lbl_total_->setText(QString::fromStdString(formatSeconds(track.duration)));
     seek_slider_->setValue(0);
 
-    // Load .lrc or embedded lyrics (re-probe embedded tags if loaded from JSON cache)
-    auto lyrics = loadLyricsForAudioFile(track.path, track.embedded_lyrics);
-    if (lyrics.empty() && track.embedded_lyrics.empty()) {
-        TrackInfo probed = extractTrackInfo(track.path);
-        if (!probed.embedded_lyrics.empty()) {
-            track.embedded_lyrics = probed.embedded_lyrics;
-            lyrics = loadLyricsForAudioFile(track.path, track.embedded_lyrics);
-        }
-    }
-    auto cover_bytes = extractCoverArtBytes(track.path);
-    lyrics_view_->setTrackVisuals(
-        QString::fromStdString(track.title),
-        QString::fromStdString(track.artist),
-        QString::fromStdString(track.album),
-        cover_bytes);
-    lyrics_view_->setLyrics(lyrics);
-    lyrics_view_->setPlaybackClock(0.0, true);
-
     if (store_.activePlaylistName() == playing_playlist_) {
-        loadActivePlaylistTable();
+        updateActiveTrackRowVisuals(prev_active_row, index);
+    } else if (prev_active_row >= 0) {
+        updateActiveTrackRowVisuals(prev_active_row, -1);
     }
 
     if (mpris_) {
-#ifdef MONOFLAC_ENABLE_MPRIS
-        QString art_url = writeMprisCoverArtUrl(track.path);
-#else
-        QString art_url;
-#endif
         mpris_->updateMetadata(
             QString::fromStdString(track.title),
             QString::fromStdString(track.artist),
             QString::fromStdString(track.album),
             track.duration,
             index,
-            art_url);
+            QString());
         mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
         mpris_->emitSeeked(0.0);
     }
+
+    // Load lyrics, cover art, and MPRIS art cache off the UI thread with generation guard
+    QPointer<MainWindow> self(this);
+    auto state = async_state_;
+    std::string track_path = track.path;
+    std::string track_title = track.title;
+    std::string track_artist = track.artist;
+    std::string track_album = track.album;
+    std::string track_embedded_lyrics = track.embedded_lyrics;
+    const double track_duration = track.duration;
+
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [self, state, gen, target_pl, index, track_duration,
+         track_path = std::move(track_path),
+         track_title = std::move(track_title),
+         track_artist = std::move(track_artist),
+         track_album = std::move(track_album),
+         track_embedded_lyrics = std::move(track_embedded_lyrics)]() mutable {
+            if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto lyrics = loadLyricsForAudioFile(track_path, track_embedded_lyrics);
+            std::string newly_probed_lyrics;
+            if (lyrics.empty() && track_embedded_lyrics.empty()) {
+                TrackInfo probed = extractTrackInfo(track_path);
+                if (!probed.embedded_lyrics.empty()) {
+                    newly_probed_lyrics = probed.embedded_lyrics;
+                    lyrics = loadLyricsForAudioFile(track_path, newly_probed_lyrics);
+                }
+            }
+            if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto cover_bytes = extractCoverArtBytes(track_path);
+#ifdef MONOFLAC_ENABLE_MPRIS
+            QString art_url = cover_bytes.empty()
+                ? QString()
+                : writeMprisCoverArtUrl(track_path, cover_bytes, gen);
+#else
+            QString art_url;
+#endif
+
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target) return;
+            QMetaObject::invokeMethod(
+                state->target,
+                [self, gen, index, track_duration,
+                 target_pl = std::move(target_pl),
+                 track_path = std::move(track_path),
+                 track_title = std::move(track_title),
+                 track_artist = std::move(track_artist),
+                 track_album = std::move(track_album),
+                 newly_probed_lyrics = std::move(newly_probed_lyrics),
+                 lyrics = std::move(lyrics),
+                 cover_bytes = std::move(cover_bytes),
+                 art_url = std::move(art_url)]() {
+                    MainWindow* win = self.data();
+                    if (!win) return;
+                    if (gen != win->engine_.playbackGeneration()) return;
+
+                    if (!newly_probed_lyrics.empty()) {
+                        const auto names = win->store_.playlistNames();
+                        if (std::find(names.begin(), names.end(), target_pl) != names.end()) {
+                            auto& pl_tracks = win->store_.tracksMut(target_pl);
+                            for (auto& t : pl_tracks) {
+                                if (t.path == track_path && t.embedded_lyrics.empty()) {
+                                    t.embedded_lyrics = newly_probed_lyrics;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (win->lyrics_view_) {
+                        win->lyrics_view_->setTrackVisuals(
+                            QString::fromStdString(track_title),
+                            QString::fromStdString(track_artist),
+                            QString::fromStdString(track_album),
+                            cover_bytes);
+                        win->lyrics_view_->setLyrics(lyrics);
+                        win->lyrics_view_->setPlaybackClock(
+                            win->engine_.position(), win->engine_.isPlaying());
+                    }
+
+                    if (win->mpris_ && !art_url.isEmpty()) {
+                        win->mpris_->updateMetadata(
+                            QString::fromStdString(track_title),
+                            QString::fromStdString(track_artist),
+                            QString::fromStdString(track_album),
+                            track_duration,
+                            index,
+                            art_url);
+                    }
+                },
+                Qt::QueuedConnection);
+        }));
+
     return true;
 }
 
@@ -1750,7 +2172,11 @@ void MainWindow::togglePlayPause() {
     } else {
         const auto& list = store_.tracks(playing_playlist_);
         if (list.empty()) {
-            playing_playlist_ = store_.activePlaylistName();
+            const std::string active = store_.activePlaylistName();
+            if (playing_playlist_ != active) {
+                playing_playlist_ = active;
+                shuffle_queue_.invalidate();
+            }
         }
         const auto& active_list = store_.tracks(playing_playlist_);
         if (!active_list.empty()) {
@@ -1759,12 +2185,14 @@ void MainWindow::togglePlayPause() {
                 idx = std::max(0, table_->currentRow());
                 if (idx >= static_cast<int>(active_list.size())) idx = 0;
             }
+            consecutive_error_skips_ = 0;
             playTrackAtIndex(idx, playing_playlist_);
         }
     }
 }
 
 void MainWindow::stopPlayback() {
+    consecutive_error_skips_ = 0;
     engine_.stop();
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     seek_slider_->setValue(0);
@@ -1776,22 +2204,32 @@ void MainWindow::playNext(bool from_eos) {
     const auto& list = store_.tracks(playing_playlist_);
     if (list.empty()) return;
 
-    int total = static_cast<int>(list.size());
-    if (from_eos && play_mode_ == 2) {
-        playTrackAtIndex(current_track_index_, playing_playlist_);
-        return;
+    if (!from_eos) {
+        consecutive_error_skips_ = 0;
     }
 
+    const int total = static_cast<int>(list.size());
+    if (shuffle_mode_ && total > 1 && shuffle_queue_.currentIndex() < 0 &&
+        current_track_index_ >= 0 && current_track_index_ < total) {
+        shuffle_queue_.setCurrent(current_track_index_, total);
+    }
+
+    std::vector<int> excluded;
+    if (shuffle_mode_ && total > 1) {
+        excluded.reserve(static_cast<size_t>(total));
+    }
+
+    int probe_idx = current_track_index_;
     int attempts = 0;
     while (attempts < total) {
-        int next_idx = 0;
+        int next_idx = -1;
         if (shuffle_mode_ && total > 1) {
-            static thread_local std::mt19937 rng{std::random_device{}()};
-            std::uniform_int_distribution<int> dist(0, total - 2);
-            int r = dist(rng);
-            next_idx = (r >= current_track_index_) ? r + 1 : r;
+            next_idx = shuffle_queue_.next(total, excluded);
+            if (next_idx < 0) {
+                break;
+            }
         } else {
-            next_idx = current_track_index_ + 1;
+            next_idx = probe_idx + 1;
             if (next_idx >= total) {
                 if (play_mode_ == 1 || (!from_eos && play_mode_ == 2)) {
                     next_idx = 0;
@@ -1801,10 +2239,14 @@ void MainWindow::playNext(bool from_eos) {
                 }
             }
         }
-        if (playTrackAtIndex(next_idx, playing_playlist_)) {
+        if (playTrackAtIndex(next_idx, playing_playlist_, true)) {
             return;
         }
-        current_track_index_ = next_idx;
+        if (shuffle_mode_ && total > 1) {
+            excluded.push_back(next_idx);
+        } else {
+            probe_idx = next_idx;
+        }
         ++attempts;
     }
     stopPlayback();
@@ -1814,17 +2256,36 @@ void MainWindow::playPrevious() {
     const auto& list = store_.tracks(playing_playlist_);
     if (list.empty()) return;
 
+    consecutive_error_skips_ = 0;
+
     if (engine_.position() > 5.0) {
         engine_.seek(0.0);
         lbl_elapsed_->setText(QStringLiteral("00:00"));
         seek_slider_->setValue(0);
         lyrics_view_->setPlaybackClock(0.0, engine_.isPlaying());
         if (mpris_) mpris_->emitSeeked(0.0);
-    } else {
-        int prev_idx = current_track_index_ - 1;
-        if (prev_idx < 0) prev_idx = static_cast<int>(list.size()) - 1;
-        playTrackAtIndex(prev_idx, playing_playlist_);
+        return;
     }
+
+    const int total = static_cast<int>(list.size());
+    if (shuffle_mode_ && total > 1) {
+        while (true) {
+            const int hist_idx = shuffle_queue_.previous();
+            if (hist_idx < 0) {
+                break;
+            }
+            if (hist_idx >= total) {
+                continue;
+            }
+            if (playTrackAtIndex(hist_idx, playing_playlist_, false)) {
+                return;
+            }
+        }
+    }
+
+    int prev_idx = current_track_index_ - 1;
+    if (prev_idx < 0) prev_idx = total - 1;
+    playTrackAtIndex(prev_idx, playing_playlist_, !shuffle_mode_);
 }
 
 void MainWindow::seekToFraction(double fraction) {
@@ -1910,6 +2371,9 @@ void MainWindow::openDacMenu() {
 void MainWindow::onClockTick() {
     if (!engine_.isPlaying() || is_seeking_ || seek_slider_->isDragging()) return;
     double pos = engine_.position();
+    if (pos > 0.25) {
+        consecutive_error_skips_ = 0;
+    }
     double dur = effectiveDuration();
     lbl_elapsed_->setText(QString::fromStdString(formatSeconds(pos)));
     if (dur > 0.0) {
@@ -1930,6 +2394,19 @@ void MainWindow::onClockTick() {
         seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(pos / dur, 0.0, 1.0) * 1000.0)));
     }
     lyrics_view_->setPlaybackClock(pos, true);
+}
+
+bool MainWindow::event(QEvent* event) {
+    if (event->type() == QEvent::ShortcutOverride) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if ((ke->key() == Qt::Key_Space || ke->key() == Qt::Key_Left || ke->key() == Qt::Key_Right) &&
+            ke->modifiers() == Qt::NoModifier &&
+            shouldIgnoreTransportShortcut()) {
+            event->accept();
+            return true;
+        }
+    }
+    return QMainWindow::event(event);
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
@@ -1965,6 +2442,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
         case Qt::Key_Return:
         case Qt::Key_Enter:
             if (table_->hasFocus() && table_->currentRow() >= 0) {
+                consecutive_error_skips_ = 0;
                 playTrackAtIndex(table_->currentRow(), store_.activePlaylistName());
                 return;
             }

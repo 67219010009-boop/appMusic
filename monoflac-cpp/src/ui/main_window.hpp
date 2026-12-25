@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -14,6 +18,7 @@
 #include "core/audio_engine.hpp"
 #include "core/mpris.hpp"
 #include "core/playlist_store.hpp"
+#include "core/shuffle_queue.hpp"
 #include "ui/eq_panel.hpp"
 #include "ui/lyrics_view.hpp"
 #include "ui/track_hover_card.hpp"
@@ -31,6 +36,7 @@ public:
     void addPathsAndOptionallyPlay(const std::vector<std::string>& paths, bool auto_play);
 
 protected:
+    bool event(QEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -44,6 +50,7 @@ private:
     void setupShortcuts();
     void refreshPlaylistTabs();
     void loadActivePlaylistTable();
+    void updateActiveTrackRowVisuals(int old_row, int new_row);
     void updateTrackCountLabel();
     void updateTrackActionStates();
     void updatePlayPauseUi(PlaybackState st);
@@ -64,7 +71,7 @@ private:
     void confirmDeletePlaylist();
     void showAboutDialog();
 
-    bool playTrackAtIndex(int index, const std::string& playlist_name = "");
+    bool playTrackAtIndex(int index, const std::string& playlist_name = "", bool sync_shuffle_history = true);
     void insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play);
     void selectAllTracks();
     void copySelectedTracksToClipboard();
@@ -83,16 +90,29 @@ private:
     void openDacMenu();
     void onClockTick();
 
+    struct AsyncState {
+        std::atomic<bool> alive{true};
+        std::atomic<uint64_t> latest_hover_probe_id{0};
+        std::mutex invoke_mutex;
+        MainWindow* target = nullptr;
+    };
+
     AudioEngine engine_;
     PlaylistStore store_;
+    ShuffleQueue shuffle_queue_;
     MprisService* mpris_ = nullptr;
+    std::shared_ptr<AsyncState> async_state_;
 
     std::string playing_playlist_ = "Default";
+    std::string loaded_table_playlist_;
     std::string output_label_ = "Auto";
     bool output_is_dac_ = false;
     QString now_playing_full_text_ = QStringLiteral("Ready");
     bool now_playing_is_error_ = false;
     int current_track_index_ = -1;
+    int consecutive_error_skips_ = 0;
+    int active_scans_ = 0;
+    uint64_t hover_probe_id_ = 0;
     double known_track_duration_ = 0.0;
     int play_mode_ = 1;  // 0 = Off, 1 = Loop All, 2 = Repeat One
     bool shuffle_mode_ = false;
