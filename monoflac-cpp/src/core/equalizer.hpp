@@ -61,6 +61,8 @@ private:
     static BiquadCoeffs computePeaking(double freq_hz, int sample_rate, double gain_db, double q = 1.41);
     static double softLimit(double x);
     void ensureFormatAndCoeffsLocked(int sample_rate, int channels);
+    void snapshotForCrossfadeLocked();
+    void clearBandStateLocked(int index);
 
     mutable std::mutex mutex_;
     bool enabled_ = false;
@@ -70,9 +72,22 @@ private:
     int sample_rate_ = 0;
     int channels_ = 0;
     bool coeffs_dirty_ = true;
+    bool has_processed_ = false;
+    double active_preamp_lin_ = 1.0;
+    std::array<double, kEqBandCount> active_bands_{};
     std::array<BiquadCoeffs, kEqBandCount> coeffs_{};
     std::vector<double> z1_;  // size = kEqBandCount * channels_
     std::vector<double> z2_;  // size = kEqBandCount * channels_
+
+    // ~10 ms click-free crossfade state when EQ parameters change during playback
+    bool crossfade_pending_ = false;
+    size_t crossfade_pos_ = 0;
+    size_t crossfade_total_ = 0;
+    double prev_preamp_lin_ = 1.0;
+    std::array<double, kEqBandCount> prev_bands_{};
+    std::array<BiquadCoeffs, kEqBandCount> prev_coeffs_{};
+    std::vector<double> prev_z1_;
+    std::vector<double> prev_z2_;
 };
 
 }  // namespace monoflac

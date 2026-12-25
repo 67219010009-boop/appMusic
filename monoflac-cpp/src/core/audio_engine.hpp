@@ -24,6 +24,12 @@ struct AudioDeviceInfo {
 
 std::vector<AudioDeviceInfo> parsePactlSinksOutput(const std::string& output);
 std::vector<AudioDeviceInfo> getAvailableAudioDevices();
+double volumeToLinearGain(double volume);
+
+enum class AudioErrorKind {
+    FileDecode,
+    OutputDevice
+};
 
 enum class PlaybackState {
     Stopped,
@@ -67,13 +73,14 @@ public:
     void setOnEos(std::function<void()> cb);
     void setOnStateChanged(std::function<void(PlaybackState)> cb);
     void setOnError(std::function<void(const std::string&)> cb);
+    void setOnTypedError(std::function<void(AudioErrorKind, const std::string&)> cb);
     void setOnOutputFallback(std::function<void(const std::string&)> cb);
 
 private:
     void stopThread();
     void playbackLoop(uint64_t gen, std::string file_path, double start_sec, std::string device);
     void notifyState(PlaybackState st);
-    void notifyError(const std::string& msg);
+    void notifyError(AudioErrorKind kind, const std::string& msg);
     void notifyOutputFallback(const std::string& dev);
 
     EqualizerDSP eq_;
@@ -101,6 +108,7 @@ private:
     std::function<void()> on_eos_;
     std::function<void(PlaybackState)> on_state_changed_;
     std::function<void(const std::string&)> on_error_;
+    std::function<void(AudioErrorKind, const std::string&)> on_typed_error_;
     std::function<void(const std::string&)> on_output_fallback_;
 
     std::thread worker_;

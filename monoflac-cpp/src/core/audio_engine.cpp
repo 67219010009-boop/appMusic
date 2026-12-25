@@ -404,6 +404,13 @@ struct WasapiOut {
         }
     }
 
+    UINT32 currentPadding() const {
+        if (!client || !started) return 0;
+        UINT32 padding = 0;
+        if (FAILED(client->GetCurrentPadding(&padding))) return 0;
+        return padding;
+    }
+
     void close(bool should_drain = false) {
         if (client) {
             if (should_drain) drain();
@@ -726,6 +733,12 @@ std::vector<AudioDeviceInfo> getAvailableAudioDevices() {
 #endif
 }
 
+double volumeToLinearGain(double volume) {
+    if (!(volume > 0.0)) return 0.0;
+    if (volume >= 0.9999) return 1.0;
+    return volume * volume * volume;
+}
+
 AudioEngine::AudioEngine() = default;
 
 AudioEngine::~AudioEngine() {
@@ -747,6 +760,11 @@ void AudioEngine::setOnError(std::function<void(const std::string&)> cb) {
     on_error_ = std::move(cb);
 }
 
+void AudioEngine::setOnTypedError(std::function<void(AudioErrorKind, const std::string&)> cb) {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    on_typed_error_ = std::move(cb);
+}
+
 void AudioEngine::setOnOutputFallback(std::function<void(const std::string&)> cb) {
     std::lock_guard<std::mutex> lock(cb_mutex_);
     on_output_fallback_ = std::move(cb);
@@ -762,13 +780,16 @@ void AudioEngine::notifyState(PlaybackState st) {
     if (cb) cb(st);
 }
 
-void AudioEngine::notifyError(const std::string& msg) {
+void AudioEngine::notifyError(AudioErrorKind kind, const std::string& msg) {
     std::function<void(const std::string&)> cb;
+    std::function<void(AudioErrorKind, const std::string&)> typed_cb;
     {
         std::lock_guard<std::mutex> lock(cb_mutex_);
         cb = on_error_;
+        typed_cb = on_typed_error_;
     }
     if (cb) cb(msg);
+    if (typed_cb) typed_cb(kind, msg);
 }
 
 void AudioEngine::notifyOutputFallback(const std::string& dev) {
@@ -911,6 +932,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     snd_pcm_t* pcm = nullptr;
 #endif
     const bool use_null_sink = (device == "null");
+    bool output_fatal_error = false;
 
     auto finishStopped = [&](bool fire_eos) {
         bool is_current = false;
@@ -935,14 +957,15 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     };
 
     auto cleanup = [&]() {
+        const bool should_drain = !stop_requested_.load() && !output_fatal_error;
 #ifdef _WIN32
-        wasapi.close(!stop_requested_.load());
+        wasapi.close(should_drain);
 #else
         if (pcm) {
-            if (stop_requested_.load()) {
-                snd_pcm_drop(pcm);
-            } else {
+            if (should_drain) {
                 snd_pcm_drain(pcm);
+            } else {
+                snd_pcm_drop(pcm);
             }
             snd_pcm_close(pcm);
             pcm = nullptr;
@@ -956,14 +979,14 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     };
 
     if (avformat_open_input(&fmt_ctx, file_path.c_str(), nullptr, nullptr) < 0) {
-        notifyError("Cannot open file: " + file_path);
+        notifyError(AudioErrorKind::FileDecode, "Cannot open file: " + file_path);
         finishStopped(false);
         return;
     }
 
     if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
         cleanup();
-        notifyError("Cannot read audio stream info");
+        notifyError(AudioErrorKind::FileDecode, "Cannot read audio stream info");
         finishStopped(false);
         return;
     }
@@ -971,7 +994,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     int audio_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
     if (audio_idx < 0) {
         cleanup();
-        notifyError("No audio stream found");
+        notifyError(AudioErrorKind::FileDecode, "No audio stream found");
         finishStopped(false);
         return;
     }
@@ -980,7 +1003,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     const AVCodec* codec = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!codec) {
         cleanup();
-        notifyError("Unsupported audio codec");
+        notifyError(AudioErrorKind::FileDecode, "Unsupported audio codec");
         finishStopped(false);
         return;
     }
@@ -989,7 +1012,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0 ||
         avcodec_open2(codec_ctx, codec, nullptr) < 0) {
         cleanup();
-        notifyError("Failed to initialize audio decoder");
+        notifyError(AudioErrorKind::FileDecode, "Failed to initialize audio decoder");
         finishStopped(false);
         return;
     }
@@ -1019,10 +1042,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 out_channels = src_channels;
                 if (!wasapi.open("default", out_rate, out_channels, out_rate, out_channels)) {
                     cleanup();
-                    notifyError("Failed to open Windows WASAPI audio output");
+                    notifyError(AudioErrorKind::OutputDevice, "Failed to open Windows WASAPI audio output");
                     finishStopped(false);
                     return;
                 }
+                device = "default";
                 bool is_current = (gen == playback_gen_.load() && !stop_requested_.load());
                 if (is_current) {
                     {
@@ -1033,7 +1057,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 }
             } else {
                 cleanup();
-                notifyError("Failed to open Windows WASAPI audio output");
+                notifyError(AudioErrorKind::OutputDevice, "Failed to open Windows WASAPI audio output");
                 finishStopped(false);
                 return;
             }
@@ -1065,10 +1089,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 out_rate = static_cast<unsigned int>(src_rate);
                 if (!openAlsaPcm(&pcm, "default", out_rate, static_cast<unsigned int>(out_channels), alsa_fmt)) {
                     cleanup();
-                    notifyError("Failed to open audio output");
+                    notifyError(AudioErrorKind::OutputDevice, "Failed to open audio output");
                     finishStopped(false);
                     return;
                 }
+                device = "default";
                 bool is_current = (gen == playback_gen_.load() && !stop_requested_.load());
                 if (is_current) {
                     {
@@ -1079,7 +1104,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 }
             } else {
                 cleanup();
-                notifyError("Failed to open PipeWire/ALSA audio output");
+                notifyError(AudioErrorKind::OutputDevice, "Failed to open PipeWire/ALSA audio output");
                 finishStopped(false);
                 return;
             }
@@ -1087,42 +1112,54 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
 #endif
     }
 
-    AVChannelLayout in_layout{};
-    if (codec_ctx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&in_layout, &codec_ctx->ch_layout);
-    } else {
-        av_channel_layout_default(&in_layout, src_channels);
-    }
+    auto rebuildSwrContext = [&]() -> bool {
+        if (swr_ctx) {
+            swr_free(&swr_ctx);
+        }
+        AVChannelLayout in_layout{};
+        if (codec_ctx->ch_layout.nb_channels > 0) {
+            av_channel_layout_copy(&in_layout, &codec_ctx->ch_layout);
+        } else {
+            av_channel_layout_default(&in_layout, src_channels);
+        }
 
-    AVChannelLayout out_layout{};
-    if (out_channels == in_layout.nb_channels) {
-        av_channel_layout_copy(&out_layout, &in_layout);
-    } else {
-        av_channel_layout_default(&out_layout, out_channels);
-    }
+        AVChannelLayout out_layout{};
+        if (out_channels == in_layout.nb_channels) {
+            av_channel_layout_copy(&out_layout, &in_layout);
+        } else {
+            av_channel_layout_default(&out_layout, out_channels);
+        }
 
-    if (swr_alloc_set_opts2(
-            &swr_ctx,
-            &out_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(out_rate),
-            &in_layout, codec_ctx->sample_fmt, src_rate,
-            0, nullptr) < 0 || swr_init(swr_ctx) < 0) {
+        bool ok = (swr_alloc_set_opts2(
+                       &swr_ctx,
+                       &out_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(out_rate),
+                       &in_layout, codec_ctx->sample_fmt, src_rate,
+                       0, nullptr) >= 0 &&
+                   swr_init(swr_ctx) >= 0);
         av_channel_layout_uninit(&in_layout);
         av_channel_layout_uninit(&out_layout);
+        if (!ok && swr_ctx) {
+            swr_free(&swr_ctx);
+        }
+        return ok;
+    };
+
+    if (!rebuildSwrContext()) {
         cleanup();
-        notifyError("Failed to initialize audio converter");
+        notifyError(AudioErrorKind::FileDecode, "Failed to initialize audio converter");
         finishStopped(false);
         return;
     }
-    av_channel_layout_uninit(&in_layout);
-    av_channel_layout_uninit(&out_layout);
 
     double current_pos_sec = 0.0;
     double discard_until_sec = -1.0;
+    double last_reported_pos = 0.0;
 
     if (start_sec > 0.0) {
         performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, start_sec);
         current_pos_sec = start_sec;
         discard_until_sec = start_sec;
+        last_reported_pos = start_sec;
         position_sec_.store(start_sec);
     }
 
@@ -1141,14 +1178,122 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     bool reached_eof = false;
     bool has_pending_pkt = false;
 
-    auto drainDecodedFrames = [&]() -> bool {
+    auto reportPlaybackPosition = [&](double raw_pos_sec) {
+        if (seek_requested_.load()) return;
+        double delay_sec = 0.0;
+        if (!use_null_sink && out_rate > 0) {
+#ifdef _WIN32
+            const UINT32 padding = wasapi.currentPadding();
+            if (padding > 0) {
+                delay_sec = static_cast<double>(padding) / static_cast<double>(out_rate);
+            }
+#else
+            snd_pcm_sframes_t delay = 0;
+            if (pcm && snd_pcm_delay(pcm, &delay) == 0 && delay > 0) {
+                delay_sec = static_cast<double>(delay) / static_cast<double>(out_rate);
+            }
+#endif
+        }
+        double compensated = std::max(0.0, raw_pos_sec - delay_sec);
+        if (compensated < last_reported_pos) {
+            compensated = last_reported_pos;
+        } else {
+            last_reported_pos = compensated;
+        }
+        position_sec_.store(compensated);
+    };
+
+    auto handleOutputError = [&]() -> bool {
+        if (stop_requested_.load()) {
+            return false;
+        }
+        if (device != "default") {
+            const unsigned int prev_rate = out_rate;
+            const int prev_channels = out_channels;
+            unsigned int new_rate = static_cast<unsigned int>(src_rate);
+            int new_channels = src_channels;
+#ifdef _WIN32
+            wasapi.close(false);
+            bool fallback_ok = wasapi.open("default", new_rate, new_channels, new_rate, new_channels);
+#else
+            if (pcm) {
+                snd_pcm_drop(pcm);
+                snd_pcm_close(pcm);
+                pcm = nullptr;
+            }
+            bool fallback_ok = openAlsaPcm(
+                &pcm, "default", new_rate, static_cast<unsigned int>(new_channels), alsa_fmt);
+#endif
+            if (fallback_ok) {
+                out_rate = new_rate;
+                out_channels = new_channels;
+                if (out_rate != prev_rate || out_channels != prev_channels) {
+                    if (!rebuildSwrContext()) {
+                        output_fatal_error = true;
+#ifdef _WIN32
+                        wasapi.close(false);
+#else
+                        if (pcm) {
+                            snd_pcm_drop(pcm);
+                            snd_pcm_close(pcm);
+                            pcm = nullptr;
+                        }
+#endif
+                        notifyError(AudioErrorKind::OutputDevice, "Audio output disconnected or failed");
+                        return false;
+                    }
+                }
+                device = "default";
+                const bool is_current = (gen == playback_gen_.load() && !stop_requested_.load());
+                if (is_current) {
+                    {
+                        std::lock_guard<std::mutex> lock(device_mutex_);
+                        output_device_ = "default";
+                    }
+                    notifyOutputFallback("default");
+                }
+                if (has_pending_pkt) {
+                    av_packet_unref(pkt);
+                    has_pending_pkt = false;
+                }
+                const double resume_pos = std::max(0.0, current_pos_sec);
+                performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, resume_pos);
+                eq_.resetFilterState();
+                current_pos_sec = resume_pos;
+                discard_until_sec = resume_pos;
+                last_reported_pos = resume_pos;
+                reached_eof = false;
+                if (!seek_requested_.load()) {
+                    position_sec_.store(resume_pos);
+                }
+                return true;
+            }
+        }
+
+        output_fatal_error = true;
+#ifdef _WIN32
+        wasapi.close(false);
+#else
+        if (pcm) {
+            snd_pcm_drop(pcm);
+            snd_pcm_close(pcm);
+            pcm = nullptr;
+        }
+#endif
+        notifyError(AudioErrorKind::OutputDevice, "Audio output disconnected or failed");
+        return false;
+    };
+
+    enum class DrainStatus { Ok, Stopped, OutputError };
+
+    auto drainDecodedFrames = [&]() -> DrainStatus {
         while (!stop_requested_.load() && !seek_requested_.load() && !pause_requested_.load()) {
             int dec_ret = avcodec_receive_frame(codec_ctx, frame);
             if (dec_ret == AVERROR(EAGAIN) || dec_ret == AVERROR_EOF) {
-                return true;
+                return DrainStatus::Ok;
             }
             if (dec_ret < 0) {
-                return true;
+                return DrainStatus::Ok;
             }
 
             double frame_pos = current_pos_sec;
@@ -1170,9 +1315,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             }
 
             current_pos_sec = frame_pos;
-            if (!seek_requested_.load()) {
-                position_sec_.store(current_pos_sec);
-            }
+            reportPlaybackPosition(current_pos_sec);
 
             int max_out_samples = av_rescale_rnd(
                 swr_get_delay(swr_ctx, src_rate) + frame->nb_samples,
@@ -1197,12 +1340,12 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 // 1. Apply 10-band EQ only if enabled (true bit-perfect bypass when OFF!)
                 eq_.processInterleaved(pcm_buf.data(), n_frames, static_cast<int>(out_rate), out_channels);
 
-                // 2. Apply single-stage volume only if < 1.0 (unity gain = zero sample alteration!)
-                const float vol = static_cast<float>(volume_.load());
-                if (vol < 0.9999f) {
+                // 2. Apply single-stage perceptual volume only if < 1.0 (unity gain = zero sample alteration!)
+                const float gain = static_cast<float>(volumeToLinearGain(volume_.load()));
+                if (gain < 0.9999f) {
                     const size_t n_samples = n_frames * static_cast<size_t>(out_channels);
                     for (size_t i = 0; i < n_samples; ++i) {
-                        pcm_buf[i] *= vol;
+                        pcm_buf[i] *= gain;
                     }
                 }
 
@@ -1220,26 +1363,22 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                     if (!wasapi.writeFramesChunked(
                             pcm_buf.data(), n_frames, out_channels,
                             stop_requested_, pause_requested_, seek_requested_)) {
-                        stop_requested_.store(true);
-                        return false;
+                        return stop_requested_.load() ? DrainStatus::Stopped : DrainStatus::OutputError;
                     }
 #else
                     if (!writeAlsaFramesChunked(
                             pcm, pcm_buf.data(), n_frames, out_channels, alsa_fmt, s32_buf, s16_buf,
                             stop_requested_, pause_requested_, seek_requested_)) {
-                        stop_requested_.store(true);
-                        return false;
+                        return stop_requested_.load() ? DrainStatus::Stopped : DrainStatus::OutputError;
                     }
 #endif
                 }
 
                 current_pos_sec += static_cast<double>(n_frames) / static_cast<double>(out_rate);
-                if (!seek_requested_.load()) {
-                    position_sec_.store(current_pos_sec);
-                }
+                reportPlaybackPosition(current_pos_sec);
             }
         }
-        return !stop_requested_.load();
+        return stop_requested_.load() ? DrainStatus::Stopped : DrainStatus::Ok;
     };
 
     while (!stop_requested_.load()) {
@@ -1270,6 +1409,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             eq_.resetFilterState();
             current_pos_sec = seek_target;
             discard_until_sec = seek_target;
+            last_reported_pos = seek_target;
             reached_eof = false;
             position_sec_.store(seek_target);
         }
@@ -1297,7 +1437,14 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
         }
 
         // Always drain any buffered frames in decoder first (prevents EAGAIN drop loop after pause)
-        if (!drainDecodedFrames()) break;
+        {
+            DrainStatus ds = drainDecodedFrames();
+            if (ds == DrainStatus::OutputError) {
+                if (handleOutputError()) continue;
+                break;
+            }
+            if (ds == DrainStatus::Stopped) break;
+        }
         if (stop_requested_.load() || seek_requested_.load() || pause_requested_.load()) continue;
 
         if (!has_pending_pkt) {
@@ -1306,7 +1453,12 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 if (read_ret == AVERROR_EOF) {
                     avcodec_send_packet(codec_ctx, nullptr);
                     reached_eof = true;
-                    if (!drainDecodedFrames()) break;
+                    DrainStatus ds = drainDecodedFrames();
+                    if (ds == DrainStatus::OutputError) {
+                        if (handleOutputError()) continue;
+                        break;
+                    }
+                    if (ds == DrainStatus::Stopped) break;
                     if (!seek_requested_.load() && !pause_requested_.load()) {
                         break;
                     }
@@ -1325,7 +1477,12 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
         int send_ret = avcodec_send_packet(codec_ctx, pkt);
         if (send_ret == AVERROR(EAGAIN)) {
             // Decoder buffer full: drain frames first, keep pkt for next iteration
-            if (!drainDecodedFrames()) break;
+            DrainStatus ds = drainDecodedFrames();
+            if (ds == DrainStatus::OutputError) {
+                if (handleOutputError()) continue;
+                break;
+            }
+            if (ds == DrainStatus::Stopped) break;
             continue;
         } else {
             av_packet_unref(pkt);
@@ -1333,14 +1490,21 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             if (send_ret < 0) continue;
         }
 
-        if (!drainDecodedFrames()) break;
+        {
+            DrainStatus ds = drainDecodedFrames();
+            if (ds == DrainStatus::OutputError) {
+                if (handleOutputError()) continue;
+                break;
+            }
+            if (ds == DrainStatus::Stopped) break;
+        }
     }
 
     if (has_pending_pkt) {
         av_packet_unref(pkt);
     }
 
-    bool natural_eos = reached_eof && !stop_requested_.load();
+    bool natural_eos = reached_eof && !stop_requested_.load() && !output_fatal_error;
     cleanup();
     finishStopped(natural_eos);
 }
