@@ -266,12 +266,10 @@ void EqualizerDSP::processInterleaved(
             break;
         }
     }
-    if (!any_band && std::abs(preamp_db_) <= 1e-4) {
+    const bool is_flat = (!any_band && std::abs(preamp_db_) <= 1e-4);
+    if (is_flat && !crossfade_pending_ && crossfade_pos_ >= crossfade_total_) {
         has_processed_ = false;
-        crossfade_pending_ = false;
-        crossfade_pos_ = 0;
-        crossfade_total_ = 0;
-        return;  // Flat bypass
+        return;  // True bit-perfect flat bypass
     }
 
     ensureFormatAndCoeffsLocked(sample_rate, channels);
@@ -279,6 +277,9 @@ void EqualizerDSP::processInterleaved(
 
     for (size_t f = 0; f < num_frames; ++f) {
         const bool fading = (crossfade_pos_ < crossfade_total_);
+        if (is_flat && !fading) {
+            break;  // Remainder of buffer stays untouched (bit-perfect flat bypass)
+        }
         double fade_alpha = 1.0;
         if (fading) {
             const double t =
@@ -323,8 +324,10 @@ void EqualizerDSP::processInterleaved(
     if (crossfade_pos_ >= crossfade_total_) {
         crossfade_pos_ = 0;
         crossfade_total_ = 0;
+        has_processed_ = !is_flat;
+    } else {
+        has_processed_ = true;
     }
-    has_processed_ = true;
 }
 
 }  // namespace monoflac
