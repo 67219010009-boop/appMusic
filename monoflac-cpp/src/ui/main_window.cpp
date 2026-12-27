@@ -388,6 +388,13 @@ MainWindow::MainWindow(QWidget* parent)
     copy_feedback_timer_->setSingleShot(true);
     copy_feedback_timer_->setInterval(2200);
     connect(copy_feedback_timer_, &QTimer::timeout, this, &MainWindow::updateTrackCountLabel);
+
+    if (!store_.lastBackupPath().empty()) {
+        setNowPlayingText(
+            QStringLiteral("Playlist file corrupted — backup saved: ") +
+                QString::fromStdString(pathToUtf8(utf8Path(store_.lastBackupPath()).filename())),
+            true);
+    }
 }
 
 MainWindow::~MainWindow() {
@@ -1403,6 +1410,11 @@ void MainWindow::openRemoteDialog() {
 
 void MainWindow::setupRemoteServer(const AppSettings& settings) {
     last_remote_port_ = std::clamp(settings.remote_port, 1024, 65535);
+    mirror_timeout_ = new QTimer(this);
+    mirror_timeout_->setSingleShot(true);
+    connect(mirror_timeout_, &QTimer::timeout, this, [this]() {
+        applyPhoneMirrorSync(false, "", -1, 0.0, false);
+    });
     remote_server_ = new RemoteServer(&store_, this);
     remote_server_->setToken(settings.remote_token);
     remote_server_->setCustomTunnelUrl(settings.remote_tunnel_url);
@@ -1425,6 +1437,7 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         snap.eq_preset = eq_panel_ ? eq_panel_->presetName() : "Flat";
         snap.pc_muted = (vol_slider_ && vol_slider_->value() == 0);
         snap.output_label = output_label_;
+        snap.playlist_revision = store_.revision();
         const auto& list = store_.tracks(playing_playlist_);
         if (current_track_index_ >= 0 && current_track_index_ < static_cast<int>(list.size())) {
             snap.track = list[static_cast<size_t>(current_track_index_)];
@@ -1526,6 +1539,13 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
 
 void MainWindow::applyPhoneMirrorSync(
     bool active, const std::string& playlist, int index, double position_sec, bool playing) {
+    if (mirror_timeout_) {
+        if (active) {
+            mirror_timeout_->start(8000);
+        } else {
+            mirror_timeout_->stop();
+        }
+    }
     if (!active) {
         if (phone_mirror_active_) {
             phone_mirror_active_ = false;
@@ -2391,6 +2411,7 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, b
     known_track_duration_ = track.duration;
     phone_mirror_active_ = false;
     phone_mirror_playing_ = false;
+    if (mirror_timeout_) mirror_timeout_->stop();
     if (switched_playlist) {
         shuffle_queue_.invalidate();
     }
@@ -2437,6 +2458,7 @@ void MainWindow::togglePlayPause() {
         const double resume_pos = phone_mirror_pos_;
         phone_mirror_active_ = false;
         phone_mirror_playing_ = false;
+        if (mirror_timeout_) mirror_timeout_->stop();
         consecutive_error_skips_ = 0;
         const auto& list = store_.tracks(target_pl);
         if (target_idx >= 0 && target_idx < static_cast<int>(list.size())) {
@@ -2483,6 +2505,7 @@ void MainWindow::stopPlayback() {
     consecutive_error_skips_ = 0;
     phone_mirror_active_ = false;
     phone_mirror_playing_ = false;
+    if (mirror_timeout_) mirror_timeout_->stop();
     engine_.stop();
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     seek_slider_->setValue(0);
@@ -2514,6 +2537,10 @@ void MainWindow::playNext(bool from_eos) {
     while (attempts < total) {
         int next_idx = -1;
         if (shuffle_mode_ && total > 1) {
+            if (from_eos && play_mode_ == 0 && shuffle_queue_.cycleDone()) {
+                stopPlayback();
+                return;
+            }
             next_idx = shuffle_queue_.next(total, excluded);
             if (next_idx < 0) {
                 break;

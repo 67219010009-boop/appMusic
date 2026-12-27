@@ -40,6 +40,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return ok
     }
 
+    fun requestPairingFromIntent(raw: String) = engine.requestPairingFromIntent(raw)
+
+    fun confirmPendingPairing(): Boolean {
+        val ok = engine.confirmPendingPairing()
+        if (ok) startKeepAliveService()
+        return ok
+    }
+
+    fun dismissPendingPairing() = engine.dismissPendingPairing()
+
     fun saveConfigAndConnect(config: ConnectionConfig) {
         engine.saveConfigAndConnect(config)
         startKeepAliveService()

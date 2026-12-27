@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -70,6 +71,7 @@ bool PlaylistStore::createPlaylist(const std::string& name) {
     if (name.empty() || playlists_.count(name)) return false;
     order_.push_back(name);
     playlists_[name] = {};
+    ++revision_;
     return true;
 }
 
@@ -84,6 +86,7 @@ bool PlaylistStore::removePlaylist(const std::string& name) {
     } else if (active_name_ == name) {
         active_name_ = order_.front();
     }
+    ++revision_;
     return true;
 }
 
@@ -124,6 +127,7 @@ int PlaylistStore::insertTracksAt(
     auto& list = tracksMut(playlist_name);
     int pos = std::clamp(insert_row, 0, static_cast<int>(list.size()));
     list.insert(list.begin() + pos, new_tracks.begin(), new_tracks.end());
+    ++revision_;
     return static_cast<int>(new_tracks.size());
 }
 
@@ -133,6 +137,7 @@ bool PlaylistStore::removeTrack(const std::string& playlist_name, int index) {
     auto& list = it->second;
     if (index < 0 || index >= static_cast<int>(list.size())) return false;
     list.erase(list.begin() + index);
+    ++revision_;
     return true;
 }
 
@@ -154,6 +159,7 @@ int PlaylistStore::removeTracks(const std::string& playlist_name, const std::vec
     for (auto rit = unique.rbegin(); rit != unique.rend(); ++rit) {
         list.erase(list.begin() + *rit);
     }
+    ++revision_;
     return static_cast<int>(unique.size());
 }
 
@@ -167,6 +173,7 @@ bool PlaylistStore::moveTrack(const std::string& playlist_name, int src, int dst
     TrackInfo item = std::move(list[src]);
     list.erase(list.begin() + src);
     list.insert(list.begin() + dst, std::move(item));
+    ++revision_;
     return true;
 }
 
@@ -238,6 +245,7 @@ bool PlaylistStore::moveTracks(
             out_new_rows->push_back(adjusted_insert + static_cast<int>(k));
         }
     }
+    ++revision_;
     return true;
 }
 
@@ -329,10 +337,13 @@ int PlaylistStore::computeInternalMoveTarget(int from_row, int insert_row, int r
 void PlaylistStore::load() {
     order_.clear();
     playlists_.clear();
+    last_backup_path_.clear();
 
     QFile file(QString::fromStdString(playlists_path_));
     if (file.open(QIODevice::ReadOnly)) {
-        auto doc = QJsonDocument::fromJson(file.readAll());
+        const QByteArray raw = file.readAll();
+        file.close();
+        auto doc = QJsonDocument::fromJson(raw);
         if (doc.isObject()) {
             QJsonObject root = doc.object();
             QJsonArray orderArr = root.value("order").toArray();
@@ -372,6 +383,13 @@ void PlaylistStore::load() {
             }
             std::string act = root.value("active").toString("Default").toStdString();
             if (playlists_.count(act)) active_name_ = act;
+        } else if (!raw.trimmed().isEmpty()) {
+            const QString src = QString::fromStdString(playlists_path_);
+            const QString backup = src + QStringLiteral(".broken-") +
+                                   QString::number(QDateTime::currentMSecsSinceEpoch());
+            if (QFile::copy(src, backup)) {
+                last_backup_path_ = backup.toStdString();
+            }
         }
     }
 
@@ -382,6 +400,7 @@ void PlaylistStore::load() {
     } else if (!playlists_.count(active_name_)) {
         active_name_ = order_.front();
     }
+    ++revision_;
 }
 
 void PlaylistStore::save() const {

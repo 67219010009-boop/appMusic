@@ -513,6 +513,7 @@ QByteArray RemoteServer::buildStateJson() const {
     root["eq_preset"] = QString::fromStdString(snap.eq_preset);
     root["pc_muted"] = snap.pc_muted;
     root["output_label"] = QString::fromStdString(snap.output_label);
+    root["playlist_revision"] = static_cast<qint64>(snap.playlist_revision);
 
     QJsonObject tr;
     tr["title"] = QString::fromStdString(snap.track.title);
@@ -580,11 +581,11 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
     if (path.rfind("/api/", 0) == 0) {
         const std::string peer_ip = sock->peerAddress().toString().toStdString();
         const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
-        if (isPeerRateLimited(peer_ip, now_ms)) {
-            sendJson(sock, 429, "Too Many Requests", "{\"error\":\"too_many_requests\"}", head_only);
-            return;
-        }
         if (!isAuthorized(auth_header, decodedQueryValue(query, QStringLiteral("token")))) {
+            if (isPeerRateLimited(peer_ip, now_ms)) {
+                sendJson(sock, 429, "Too Many Requests", "{\"error\":\"too_many_requests\"}", head_only);
+                return;
+            }
             recordAuthFailure(peer_ip, now_ms);
             sendJson(sock, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", head_only);
             return;
@@ -610,6 +611,7 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
             }
         }
         root["playlists"] = arr;
+        root["revision"] = store_ ? static_cast<qint64>(store_->revision()) : 0;
         sendJson(sock, 200, "OK", QJsonDocument(root).toJson(QJsonDocument::Compact), head_only);
         return;
     }
@@ -636,6 +638,7 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
             }
         }
         root["tracks"] = arr;
+        root["revision"] = store_ ? static_cast<qint64>(store_->revision()) : 0;
         sendJson(sock, 200, "OK", QJsonDocument(root).toJson(QJsonDocument::Compact), head_only);
         return;
     }

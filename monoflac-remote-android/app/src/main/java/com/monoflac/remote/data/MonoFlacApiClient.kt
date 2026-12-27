@@ -44,49 +44,53 @@ class MonoFlacApiClient {
 
     suspend fun getState(baseUrl: String, token: String): PlayerState? = withContext(Dispatchers.IO) {
         val body = getJson(baseUrl, token, "/api/state") ?: return@withContext null
-        parseState(body)
+        parseStateOrNull(body)
     }
 
     suspend fun getPlaylists(baseUrl: String, token: String): Pair<String, List<PlaylistSummary>>? =
         withContext(Dispatchers.IO) {
             val body = getJson(baseUrl, token, "/api/playlists") ?: return@withContext null
-            val root = JSONObject(body)
-            val active = root.optString("active", "Default")
-            val arr = root.optJSONArray("playlists")
-            val out = mutableListOf<PlaylistSummary>()
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    out.add(PlaylistSummary(o.optString("name"), o.optInt("count")))
+            runCatching {
+                val root = JSONObject(body)
+                val active = root.optString("active", "Default")
+                val arr = root.optJSONArray("playlists")
+                val out = mutableListOf<PlaylistSummary>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        out.add(PlaylistSummary(o.optString("name"), o.optInt("count")))
+                    }
                 }
-            }
-            active to out
+                active to out
+            }.getOrNull()
         }
 
     suspend fun getTracks(baseUrl: String, token: String, playlist: String): List<TrackSummary>? =
         withContext(Dispatchers.IO) {
             val body = getJson(baseUrl, token, "/api/playlists/tracks?playlist=${enc(playlist)}")
                 ?: return@withContext null
-            val root = JSONObject(body)
-            val arr = root.optJSONArray("tracks")
-            val out = mutableListOf<TrackSummary>()
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    out.add(
-                        TrackSummary(
-                            index = o.optInt("index", i),
-                            title = o.optString("title"),
-                            artist = o.optString("artist"),
-                            album = o.optString("album"),
-                            duration = o.optDouble("duration", 0.0),
-                            codec = o.optString("codec"),
-                            spec = o.optString("spec")
+            runCatching {
+                val root = JSONObject(body)
+                val arr = root.optJSONArray("tracks")
+                val out = mutableListOf<TrackSummary>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        out.add(
+                            TrackSummary(
+                                index = o.optInt("index", i),
+                                title = o.optString("title"),
+                                artist = o.optString("artist"),
+                                album = o.optString("album"),
+                                duration = o.optDouble("duration", 0.0),
+                                codec = o.optString("codec"),
+                                spec = o.optString("spec")
+                            )
                         )
-                    )
+                    }
                 }
-            }
-            out
+                out
+            }.getOrNull()
         }
 
     suspend fun getLyrics(
@@ -97,56 +101,58 @@ class MonoFlacApiClient {
     ): LyricsPayload? = withContext(Dispatchers.IO) {
         val body = getJson(baseUrl, token, "/api/lyrics?playlist=${enc(playlist)}&index=$index")
             ?: return@withContext null
-        val root = JSONObject(body)
-        val arr = root.optJSONArray("lines")
-        val lines = mutableListOf<LyricLine>()
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val lo = arr.getJSONObject(i)
-                val wa = lo.optJSONArray("words")
-                val words = mutableListOf<LyricWord>()
-                if (wa != null) {
-                    for (k in 0 until wa.length()) {
-                        val wo = wa.getJSONObject(k)
-                        words.add(
-                            LyricWord(
-                                text = wo.optString("text"),
-                                startSec = wo.optDouble("start", 0.0),
-                                endSec = wo.optDouble("end", 0.0)
+        runCatching {
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("lines")
+            val lines = mutableListOf<LyricLine>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val lo = arr.getJSONObject(i)
+                    val wa = lo.optJSONArray("words")
+                    val words = mutableListOf<LyricWord>()
+                    if (wa != null) {
+                        for (k in 0 until wa.length()) {
+                            val wo = wa.getJSONObject(k)
+                            words.add(
+                                LyricWord(
+                                    text = wo.optString("text"),
+                                    startSec = wo.optDouble("start", 0.0),
+                                    endSec = wo.optDouble("end", 0.0)
+                                )
                             )
-                        )
+                        }
                     }
-                }
-                val rwa = lo.optJSONArray("romaji_words")
-                val romajiWords = mutableListOf<LyricWord>()
-                if (rwa != null) {
-                    for (k in 0 until rwa.length()) {
-                        val wo = rwa.getJSONObject(k)
-                        romajiWords.add(
-                            LyricWord(
-                                text = wo.optString("text"),
-                                startSec = wo.optDouble("start", 0.0),
-                                endSec = wo.optDouble("end", 0.0)
+                    val rwa = lo.optJSONArray("romaji_words")
+                    val romajiWords = mutableListOf<LyricWord>()
+                    if (rwa != null) {
+                        for (k in 0 until rwa.length()) {
+                            val wo = rwa.getJSONObject(k)
+                            romajiWords.add(
+                                LyricWord(
+                                    text = wo.optString("text"),
+                                    startSec = wo.optDouble("start", 0.0),
+                                    endSec = wo.optDouble("end", 0.0)
+                                )
                             )
-                        )
+                        }
                     }
-                }
-                lines.add(
-                    LyricLine(
-                        timeSec = lo.optDouble("time", 0.0),
-                        endSec = lo.optDouble("end", 0.0),
-                        voice = lo.optString("voice"),
-                        text = lo.optString("text"),
-                        romaji = lo.optString("romaji"),
-                        th = lo.optString("th"),
-                        en = lo.optString("en"),
-                        words = words,
-                        romajiWords = romajiWords
+                    lines.add(
+                        LyricLine(
+                            timeSec = lo.optDouble("time", 0.0),
+                            endSec = lo.optDouble("end", 0.0),
+                            voice = lo.optString("voice"),
+                            text = lo.optString("text"),
+                            romaji = lo.optString("romaji"),
+                            th = lo.optString("th"),
+                            en = lo.optString("en"),
+                            words = words,
+                            romajiWords = romajiWords
+                        )
                     )
-                )
+                }
             }
-        }
-        LyricsPayload(hasWordTiming = root.optBoolean("has_word_timing", false), lines = lines)
+            LyricsPayload(hasWordTiming = root.optBoolean("has_word_timing", false), lines = lines)
+        }.getOrNull()
     }
 
     suspend fun postControl(
@@ -182,6 +188,9 @@ class MonoFlacApiClient {
             }
         }.getOrNull()
 
+    internal fun parseStateOrNull(body: String): PlayerState? =
+        runCatching { parseState(body) }.getOrNull()
+
     private fun parseState(body: String): PlayerState {
         val o = JSONObject(body)
         val tr = o.optJSONObject("track") ?: JSONObject()
@@ -198,6 +207,7 @@ class MonoFlacApiClient {
             eqPreset = o.optString("eq_preset", "Flat"),
             pcMuted = o.optBoolean("pc_muted", false),
             outputLabel = o.optString("output_label", "Auto"),
+            playlistRevision = o.optLong("playlist_revision", 0L),
             track = TrackSummary(
                 index = o.optInt("track_index", -1),
                 title = tr.optString("title"),

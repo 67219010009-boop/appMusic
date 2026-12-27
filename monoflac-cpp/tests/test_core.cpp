@@ -1210,19 +1210,81 @@ void testRemoteServerHelpersAndHttpApi() {
     assert(play_track_called);
     assert(!play_track_auto_play);
 
-    // 9. Auth rate limiting: 10 bad tokens -> 401, 11th -> 429
+    // 9. Auth rate limiting: 10 bad tokens -> 401, 11th bad token -> 429, valid token still -> 200 OK (Tunnel owner safe)
     for (int i = 0; i < 10; ++i) {
         QByteArray bad = sendRawHttp(
             port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer WRONG\r\n\r\n");
         assert(bad.startsWith("HTTP/1.1 401 Unauthorized"));
     }
-    QByteArray limited = sendRawHttp(
+    QByteArray bad_limited = sendRawHttp(
+        port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer WRONG\r\n\r\n");
+    assert(bad_limited.startsWith("HTTP/1.1 429 Too Many Requests"));
+
+    QByteArray valid_after_limit = sendRawHttp(
         port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
-    assert(limited.startsWith("HTTP/1.1 429 Too Many Requests"));
+    assert(valid_after_limit.startsWith("HTTP/1.1 200 OK"));
+    assert(valid_after_limit.contains("\"playlist_revision\":"));
 
     server.stop();
     fs::remove_all(tmp_dir);
     std::cout << "[PASS] testRemoteServerHelpersAndHttpApi\n";
+}
+
+void testShuffleCycleDoneAndCorruptPlaylistBackup() {
+    // 1. ShuffleQueue::cycleDone() tracks end of cycle accurately for Repeat Off
+    ShuffleQueue sq;
+    sq.setSeed(7);
+    sq.reset(3, 0);
+    assert(!sq.cycleDone());
+    assert(sq.next(3) >= 0);
+    assert(!sq.cycleDone());
+    assert(sq.next(3) >= 0);
+    assert(sq.cycleDone());
+    assert(sq.previous() >= 0);
+    assert(!sq.cycleDone());
+    assert(sq.next(3) >= 0);
+    assert(sq.cycleDone());
+
+    // 2. Corrupt playlists_cpp.json creates a .broken-* backup preserving original bytes
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / "monoflac_corrupt_playlist_test";
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const fs::path pl_file = tmp_dir / "playlists_cpp.json";
+    const std::string broken_content = "{ this is definitely broken JSON !!!";
+    {
+        std::ofstream f(pl_file, std::ios::binary);
+        f << broken_content;
+    }
+
+    PlaylistStore store(pathToUtf8(tmp_dir));
+    assert(!store.lastBackupPath().empty());
+    assert(store.lastBackupPath().find(".broken-") != std::string::npos);
+    {
+        std::ifstream bf(utf8Path(store.lastBackupPath()), std::ios::binary);
+        std::string backed_up((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+        assert(backed_up == broken_content);
+    }
+
+    // 3. Revision increments on mutations
+    const uint64_t r0 = store.revision();
+    TrackInfo t;
+    t.path = "/tmp/a.flac";
+    t.title = "A";
+    store.insertTracksAt("Default", 0, {t});
+    assert(store.revision() > r0);
+    const uint64_t r1 = store.revision();
+    store.insertTracksAt("Default", 1, {t});
+    assert(store.revision() > r1);
+    const uint64_t r2 = store.revision();
+    store.moveTrack("Default", 0, 1);
+    assert(store.revision() > r2);
+    const uint64_t r3 = store.revision();
+    store.removeTrack("Default", 0);
+    assert(store.revision() > r3);
+
+    fs::remove_all(tmp_dir);
+    std::cout << "[PASS] testShuffleCycleDoneAndCorruptPlaylistBackup\n";
 }
 
 void testScanPathsRecursivelyHandlesBrokenSymlink() {
@@ -1265,6 +1327,7 @@ int main() {
     testQrCodeEncoding();
     testRemoteServerHelpersAndHttpApi();
     testScanPathsRecursivelyHandlesBrokenSymlink();
+    testShuffleCycleDoneAndCorruptPlaylistBackup();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;
 }

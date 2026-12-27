@@ -88,6 +88,7 @@ data class PlayerState(
     val eqPreset: String = "Flat",
     val pcMuted: Boolean = false,
     val outputLabel: String = "Auto",
+    val playlistRevision: Long = 0L,
     val track: TrackSummary = TrackSummary()
 ) {
     val isPlaying: Boolean get() = state == "playing"
@@ -105,6 +106,7 @@ data class PlayerState(
             eqPreset == other.eqPreset &&
             pcMuted == other.pcMuted &&
             outputLabel == other.outputLabel &&
+            playlistRevision == other.playlistRevision &&
             track.title == other.track.title &&
             track.artist == other.track.artist &&
             track.album == other.track.album &&

@@ -150,6 +150,42 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
             )
         }
     }
+
+    state.pendingPairingConfig?.let { pending ->
+        val routes = buildList {
+            if (pending.lanUrl.isNotBlank()) add("LAN: ${pending.lanUrl}")
+            if (pending.tailscaleUrl.isNotBlank()) add("Tailscale: ${pending.tailscaleUrl}")
+            if (pending.tunnelUrl.isNotBlank()) add("Tunnel: ${pending.tunnelUrl}")
+        }.joinToString("\n")
+        AlertDialog(
+            onDismissRequest = { vm.dismissPendingPairing() },
+            containerColor = MonoColors.Surface,
+            title = { Text("Connect to MonoFLAC PC?", color = MonoColors.TextPrimary) },
+            text = {
+                Text(
+                    "Pair this app with:\n$routes\n\nOnly continue if you trust this link.",
+                    color = MonoColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { vm.confirmPendingPairing() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MonoColors.Accent,
+                        contentColor = MonoColors.OnAccent
+                    )
+                ) {
+                    Text("Connect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissPendingPairing() }) {
+                    Text("Cancel", color = MonoColors.TextSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable

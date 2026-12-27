@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -72,6 +73,8 @@ public:
     void saveSettings(const AppSettings& s) const;
 
     std::string configDir() const { return config_dir_; }
+    uint64_t revision() const { return revision_; }
+    std::string lastBackupPath() const { return last_backup_path_; }
 
 private:
     static std::string resolveConfigDir(const std::string& override_dir);
@@ -82,6 +85,8 @@ private:
     std::vector<std::string> order_;
     std::map<std::string, std::vector<TrackInfo>> playlists_;
     std::string active_name_ = "Default";
+    uint64_t revision_ = 1;
+    std::string last_backup_path_;
 };
 
 }  // namespace monoflac

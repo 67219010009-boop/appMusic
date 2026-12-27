@@ -161,6 +161,11 @@ public:
         return -1;
     }
 
+    bool cycleDone() const {
+        return track_count_ > 0 && bag_.empty() &&
+               history_pos_ + 1 >= static_cast<int>(history_.size());
+    }
+
 private:
     static constexpr size_t kMaxHistory = 4096;
 

@@ -624,6 +624,7 @@ private class LyricsCanvasController {
     var displayTime: Double = 0.0
     var viewportHeightPx: Int = 0
     var lastLyricsRef: LyricsPayload? = null
+    var opacitiesInitialized: Boolean = false
     var blockOpacities: FloatArray = FloatArray(0)
 
     fun maxScroll(layout: LyricsLayout): Float =
@@ -631,7 +632,8 @@ private class LyricsCanvasController {
 
     fun ensureOpacitiesSize(count: Int) {
         if (blockOpacities.size != count) {
-            blockOpacities = FloatArray(count) { 0.30f }
+            blockOpacities = FloatArray(count) { 0.40f }
+            opacitiesInitialized = false
         }
     }
 
@@ -640,18 +642,22 @@ private class LyricsCanvasController {
         synced: Boolean,
         inInterludeDim: Boolean
     ): Float {
-        if (!synced) return 0.88f
+        if (!synced) return 0.92f
         if (activeIndex >= 0) {
             if (blk.lineIndex == activeIndex) {
                 return if (inInterludeDim) 0.42f else 1.0f
             }
             return when (abs(blk.lineIndex - activeIndex)) {
-                1 -> 0.46f
-                2 -> 0.30f
-                else -> 0.19f
+                1 -> 0.50f
+                2 -> 0.34f
+                else -> 0.22f
             }
         }
-        return if (blk.lineIndex <= 1) 0.48f else 0.28f
+        return when (blk.lineIndex) {
+            0 -> 0.68f
+            1 -> 0.48f
+            else -> 0.30f
+        }
     }
 
     fun updateTargetScroll(layout: LyricsLayout, snapImmediately: Boolean) {
@@ -842,9 +848,14 @@ private fun AppleLyricsCanvas(
     // Sync discrete clock/layout changes into the simulation controller without triggering per-frame recomposition
     LaunchedEffect(layout, clock) {
         val isNewTrack = controller.lastLyricsRef !== lyrics
-        controller.lastLyricsRef = lyrics
+        val needsFullInit = layout.blocks.isNotEmpty() &&
+            (isNewTrack || !controller.opacitiesInitialized || controller.blockOpacities.size != layout.blocks.size)
         controller.viewportHeightPx = viewportH
         controller.ensureOpacitiesSize(layout.blocks.size)
+        if (layout.blocks.isNotEmpty()) {
+            controller.lastLyricsRef = lyrics
+            controller.opacitiesInitialized = true
+        }
 
         val nowMs = SystemClock.elapsedRealtime()
         val incomingTime = clock.currentPosSec(nowMs)
@@ -857,7 +868,7 @@ private fun AppleLyricsCanvas(
         controller.scrollY = controller.scrollY.coerceIn(0f, maxS)
         controller.targetScrollY = controller.targetScrollY.coerceIn(0f, maxS)
 
-        if (isNewTrack) {
+        if (needsFullInit) {
             controller.manualScrollUntilMs = 0L
             controller.flingVelocity = 0f
             controller.updateTargetScroll(layout, snapImmediately = true)
@@ -947,12 +958,18 @@ private fun AppleLyricsCanvas(
                             controller.displayTime > blk.endSec + 0.6
                         val targetOp = controller.targetOpacityFor(blk, layout.synced, dim)
                         val curOp = controller.blockOpacities[blk.lineIndex]
-                        val diffOp = targetOp - curOp
-                        if (abs(diffOp) > 0.005f) {
-                            controller.blockOpacities[blk.lineIndex] = curOp + diffOp * opAlpha
+                        if (targetOp >= 0.99f && curOp < 0.99f) {
+                            // Newly active line snaps immediately to full brightness (no gray delay on syllable 1)
+                            controller.blockOpacities[blk.lineIndex] = 1.0f
                             opacityMoving = true
-                        } else if (curOp != targetOp) {
-                            controller.blockOpacities[blk.lineIndex] = targetOp
+                        } else {
+                            val diffOp = targetOp - curOp
+                            if (abs(diffOp) > 0.005f) {
+                                controller.blockOpacities[blk.lineIndex] = curOp + diffOp * opAlpha
+                                opacityMoving = true
+                            } else if (curOp != targetOp) {
+                                controller.blockOpacities[blk.lineIndex] = targetOp
+                            }
                         }
                     }
                 }
@@ -1077,7 +1094,7 @@ private fun AppleLyricsCanvas(
 
             // 1. Primary lyric line (feathered syllable sweep + glow + float when word-timed)
             if (activeHighlight && blk.hasWordTiming && blk.primarySpans.isNotEmpty()) {
-                val unsung = 0x5CFFFFFF
+                val unsung = 0x75FFFFFF
                 val sung = 0xFFFFFFFF.toInt()
                 val glow = 0x2AFFFFFF
                 for (sp in blk.primarySpans) {

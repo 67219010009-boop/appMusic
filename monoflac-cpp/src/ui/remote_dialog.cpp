@@ -238,6 +238,14 @@ void RemoteDialog::buildUi() {
     });
     custom_row->addWidget(btn_save_tunnel_);
     routes_layout->addLayout(custom_row);
+
+    auto* security_note = new QLabel(
+        QStringLiteral("Security note: LAN HTTP is unencrypted — avoid untrusted public Wi-Fi; prefer Tailscale or HTTPS Cloudflare Tunnel."),
+        routes_card);
+    security_note->setObjectName(QStringLiteral("metaLabel"));
+    security_note->setWordWrap(true);
+    routes_layout->addWidget(security_note);
+
     left->addWidget(routes_card);
     left->addStretch(1);
 

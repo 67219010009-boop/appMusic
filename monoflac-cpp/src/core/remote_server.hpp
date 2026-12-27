@@ -30,6 +30,7 @@ struct RemotePlaybackSnapshot {
     std::string eq_preset = "Flat";
     bool pc_muted = false;
     std::string output_label = "Auto";
+    uint64_t playlist_revision = 0;
     TrackInfo track;
 };
 

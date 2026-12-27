@@ -48,7 +48,8 @@ data class RemoteUiState(
     val statusMessage: String = "Tap route badge to pair with PC",
     val probeStatus: RouteProbeStatus = RouteProbeStatus(),
     val showConnectionSheet: Boolean = false,
-    val showQrScanner: Boolean = false
+    val showQrScanner: Boolean = false,
+    val pendingPairingConfig: ConnectionConfig? = null
 ) {
     val displayedTrack: TrackSummary
         get() = if (outputMode == OutputMode.PHONE && phoneTrack != null) phoneTrack else playerState.track
@@ -66,6 +67,27 @@ data class RemoteUiState(
 
     val displayedIsPlaying: Boolean
         get() = if (outputMode == OutputMode.PHONE) phonePlaying else playerState.isPlaying
+}
+
+/**
+ * Resolves pairing input safely: `monoflac://pair` deep links/QRs must carry their own token
+ * and never inherit the existing token or routes (prevents token-theft phishing links).
+ */
+internal fun resolvePairingConfig(raw: String, existing: ConnectionConfig): ConnectionConfig? {
+    val parsed = PairingUriParser.parse(raw) ?: return null
+    val isPairLink = raw.trim().startsWith("monoflac://pair", ignoreCase = true)
+    if (isPairLink) {
+        if (parsed.token.isBlank()) return null
+        return parsed.copy(streamQuality = existing.streamQuality)
+    }
+    return ConnectionConfig(
+        lanUrl = parsed.lanUrl.ifBlank { existing.lanUrl },
+        tailscaleUrl = parsed.tailscaleUrl.ifBlank { existing.tailscaleUrl },
+        tunnelUrl = parsed.tunnelUrl.ifBlank { existing.tunnelUrl },
+        token = parsed.token.ifBlank { existing.token },
+        routePreference = parsed.routePreference,
+        streamQuality = existing.streamQuality
+    )
 }
 
 /**
@@ -100,6 +122,8 @@ class RemotePlayerEngine private constructor(context: Context) {
     private var phoneActiveQuality: String = "lossless"
     private var phoneQueuePlaylist: String = ""
     private var phoneQueueTracks: List<TrackSummary> = emptyList()
+    private val phoneShuffleVisited = mutableSetOf<Int>()
+    private var lastKnownPlaylistRevision: Long = 0L
     private var lastMirrorSyncMs: Long = 0L
     private var consecutiveStreamErrors: Int = 0
     private var lastStreamErrorMs: Long = 0L
@@ -319,6 +343,13 @@ class RemotePlayerEngine private constructor(context: Context) {
         return if (phoneActiveQuality == "lossless") rawPos else phoneTranscodeOffsetSec + rawPos
     }
 
+    private fun checkPlaylistRevision(rev: Long) {
+        if (rev > 0L && rev != lastKnownPlaylistRevision) {
+            lastKnownPlaylistRevision = rev
+            refreshPlaylists()
+        }
+    }
+
     private suspend fun sendPhoneMirrorSyncBlocking(
         active: Boolean,
         playlist: String,
@@ -335,7 +366,9 @@ class RemotePlayerEngine private constructor(context: Context) {
             .put("index", index)
             .put("position", posSec.coerceAtLeast(0.0))
             .put("playing", playing)
-        return api.postControl(st.activeBaseUrl, st.config.token, "sync_phone", body) != null
+        val ps = api.postControl(st.activeBaseUrl, st.config.token, "sync_phone", body) ?: return false
+        checkPlaylistRevision(ps.playlistRevision)
+        return true
     }
 
     private fun sendPhoneMirrorSync(active: Boolean, playlist: String, index: Int, posSec: Double, playing: Boolean) {
@@ -365,11 +398,20 @@ class RemotePlayerEngine private constructor(context: Context) {
         val pl = st.phonePlaylist
         when {
             st.playerState.shuffle && list.size > 1 -> {
-                val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
-                var nextPos = Random.nextInt(list.size - 1)
-                if (curPos >= 0 && nextPos >= curPos) nextPos++
-                val next = list[nextPos]
-                startPhoneStream(pl, next.index, next, 0.0, autoPlay = true)
+                if (st.phoneTrackIndex >= 0) phoneShuffleVisited.add(st.phoneTrackIndex)
+                val unvisited = list.filter { it.index !in phoneShuffleVisited }
+                val candidate = if (unvisited.isNotEmpty()) {
+                    unvisited[Random.nextInt(unvisited.size)]
+                } else if (mode == 1) {
+                    phoneShuffleVisited.clear()
+                    val pool = list.filter { it.index != st.phoneTrackIndex }.ifEmpty { list }
+                    pool[Random.nextInt(pool.size)]
+                } else {
+                    exoPlayer?.pause()
+                    updateClock(0.0, st.phoneDurationSec, false, force = true)
+                    return
+                }
+                startPhoneStream(pl, candidate.index, candidate, 0.0, autoPlay = true)
             }
             else -> {
                 val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
@@ -391,18 +433,26 @@ class RemotePlayerEngine private constructor(context: Context) {
     }
 
     fun applyPairingUri(raw: String): Boolean {
-        val parsed = PairingUriParser.parse(raw) ?: return false
-        val merged = ConnectionConfig(
-            lanUrl = parsed.lanUrl.ifBlank { _uiState.value.config.lanUrl },
-            tailscaleUrl = parsed.tailscaleUrl.ifBlank { _uiState.value.config.tailscaleUrl },
-            tunnelUrl = parsed.tunnelUrl.ifBlank { _uiState.value.config.tunnelUrl },
-            token = parsed.token.ifBlank { _uiState.value.config.token },
-            routePreference = parsed.routePreference,
-            streamQuality = _uiState.value.config.streamQuality
-        )
+        val merged = resolvePairingConfig(raw, _uiState.value.config) ?: return false
         saveConfigAndConnect(merged)
-        _uiState.update { it.copy(showQrScanner = false, showConnectionSheet = false) }
+        _uiState.update { it.copy(showQrScanner = false, showConnectionSheet = false, pendingPairingConfig = null) }
         return true
+    }
+
+    fun requestPairingFromIntent(raw: String) {
+        val cfg = resolvePairingConfig(raw, _uiState.value.config) ?: return
+        _uiState.update { it.copy(pendingPairingConfig = cfg) }
+    }
+
+    fun confirmPendingPairing(): Boolean {
+        val cfg = _uiState.value.pendingPairingConfig ?: return false
+        _uiState.update { it.copy(pendingPairingConfig = null, showQrScanner = false, showConnectionSheet = false) }
+        saveConfigAndConnect(cfg)
+        return true
+    }
+
+    fun dismissPendingPairing() {
+        _uiState.update { it.copy(pendingPairingConfig = null) }
     }
 
     fun saveConfigAndConnect(config: ConnectionConfig) {
@@ -564,6 +614,7 @@ class RemotePlayerEngine private constructor(context: Context) {
                     val remote = api.getState(st.activeBaseUrl, st.config.token)
                     if (remote != null) {
                         failCount = 0
+                        checkPlaylistRevision(remote.playlistRevision)
                         val changed = !st.playerState.sameDiscreteStateAs(remote)
                         if (changed) {
                             _uiState.update { it.copy(playerState = remote) }
@@ -752,6 +803,12 @@ class RemotePlayerEngine private constructor(context: Context) {
         val effQuality = st.config.streamQuality.resolveForRoute(st.activeRoute)
         phoneActiveQuality = effQuality
         phoneTranscodeOffsetSec = if (effQuality == "lossless") 0.0 else startSec
+        if (playlist != st.phonePlaylist) {
+            phoneShuffleVisited.clear()
+        }
+        if (index >= 0) {
+            phoneShuffleVisited.add(index)
+        }
 
         val streamUrl = api.buildStreamUrl(st.activeBaseUrl, st.config.token, playlist, index, effQuality, startSec)
         val coverUrl = api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index, track.cacheTag)
@@ -794,6 +851,9 @@ class RemotePlayerEngine private constructor(context: Context) {
     fun playTrack(track: TrackSummary, playlist: String = _uiState.value.selectedPlaylist) {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
+            if (playlist != st.phonePlaylist) {
+                phoneShuffleVisited.clear()
+            }
             if (playlist == st.selectedPlaylist && st.tracks.isNotEmpty()) {
                 phoneQueuePlaylist = playlist
                 phoneQueueTracks = st.tracks
@@ -945,6 +1005,7 @@ class RemotePlayerEngine private constructor(context: Context) {
         if (st.activeBaseUrl.isBlank()) return
         scope.launch {
             api.postControl(st.activeBaseUrl, st.config.token, action, payload)?.let { ps ->
+                checkPlaylistRevision(ps.playlistRevision)
                 _uiState.update { it.copy(playerState = ps) }
                 updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
                 ensureArtworkCached(ps.playlist, ps.trackIndex, ps.track)

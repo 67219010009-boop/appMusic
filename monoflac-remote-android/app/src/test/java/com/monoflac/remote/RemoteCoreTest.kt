@@ -1,5 +1,6 @@
 package com.monoflac.remote
 
+import com.monoflac.remote.audio.resolvePairingConfig
 import com.monoflac.remote.data.*
 import com.monoflac.remote.ui.extractTightYPlane
 import com.monoflac.remote.ui.springStep
@@ -173,5 +174,41 @@ class RemoteCoreTest {
         assertEquals(1f, syllableProgress(displayTime = 13.0, startSec = 10.0, endSec = 12.0), 0.0001f)
         // Zero-duration span floors to 0.06s
         assertEquals(0.5f, syllableProgress(displayTime = 10.03, startSec = 10.0, endSec = 10.0), 0.001f)
+    }
+
+    @Test
+    fun pairingDeepLinkRejectsMissingTokenAndDoesNotLeakExistingConfig() {
+        val existing = ConnectionConfig(
+            lanUrl = "http://192.168.1.10:8765",
+            tailscaleUrl = "http://100.64.0.5:8765",
+            tunnelUrl = "https://old.trycloudflare.com",
+            token = "SECRET_OLD_TOKEN",
+            streamQuality = StreamQuality.HIGH
+        )
+        // Phishing link without token must be rejected
+        assertNull(resolvePairingConfig("monoflac://pair?lan=http://evil.local:8765", existing))
+
+        // Valid pair link with token replaces routes/token cleanly without keeping old routes or token
+        val accepted = resolvePairingConfig(
+            "monoflac://pair?lan=http://192.168.1.99:8765&token=NEW_TOK_1234",
+            existing
+        )
+        assertNotNull(accepted)
+        assertEquals("http://192.168.1.99:8765", accepted!!.lanUrl)
+        assertEquals("", accepted.tailscaleUrl)
+        assertEquals("", accepted.tunnelUrl)
+        assertEquals("NEW_TOK_1234", accepted.token)
+        assertEquals(StreamQuality.HIGH, accepted.streamQuality)
+    }
+
+    @Test
+    fun apiClientParseStateHandlesNonJsonGracefully() {
+        val api = MonoFlacApiClient()
+        assertNull(api.parseStateOrNull("<html>Wi-Fi captive portal</html>"))
+        assertNull(api.parseStateOrNull(""))
+        val ok = api.parseStateOrNull("""{"state":"playing","playlist_revision":7,"track":{"title":"Test"}}""")
+        assertNotNull(ok)
+        assertEquals("playing", ok!!.state)
+        assertEquals(7L, ok.playlistRevision)
     }
 }

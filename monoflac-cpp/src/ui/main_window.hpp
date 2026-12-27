@@ -144,6 +144,7 @@ private:
     QTimer* clock_timer_ = nullptr;
     QTimer* copy_feedback_timer_ = nullptr;
     QTimer* settings_save_timer_ = nullptr;
+    QTimer* mirror_timeout_ = nullptr;
 
     // Top bar
     QPushButton* btn_prev_ = nullptr;

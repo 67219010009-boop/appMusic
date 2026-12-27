@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     private fun handlePairingIntent(intent: Intent?) {
         val data = intent?.dataString ?: return
         if (data.startsWith("monoflac://pair", ignoreCase = true)) {
-            vm.applyPairingUri(data)
+            vm.requestPairingFromIntent(data)
         }
     }
 
