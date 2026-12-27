@@ -1,0 +1,22 @@
+{
+  "item.monoflac.phone": "MonoFLAC Phone",
+  "block.monoflac.speaker": "MonoFLAC Studio Speaker",
+  "item.monoflac.speaker": "MonoFLAC Studio Speaker",
+  "itemGroup.monoflac": "MonoFLAC",
+  "key.categories.monoflac": "MonoFLAC Phone",
+  "key.monoflac.open_phone": "Open MonoFLAC Phone",
+  "key.monoflac.play_pause": "Play / Pause",
+  "key.monoflac.next_track": "Next Track",
+  "key.monoflac.prev_track": "Previous Track",
+  "key.monoflac.toggle_hud": "Toggle Lyrics HUD",
+  "tooltip.monoflac.phone.hint": "Right-click to open • Shift+Right-click a Speaker to pair",
+  "tooltip.monoflac.phone.paired": "Paired to Speaker at (%s, %s, %s)",
+  "message.monoflac.speaker_paired": "Paired MonoFLAC Phone to Speaker at (%s, %s, %s)",
+  "message.monoflac.speaker_unpaired": "Unpaired MonoFLAC Phone from Speaker at (%s, %s, %s)",
+  "message.monoflac.speaker_not_found": "Paired speaker is no longer at (%s, %s, %s)",
+  "message.monoflac.ffmpeg_missing": "FFmpeg was not found. Install FFmpeg or set ffmpegPath in MonoFLAC config.",
+  "screen.monoflac.phone.title": "MonoFLAC Phone",
+  "hud.monoflac.now_playing": "Now Playing",
+  "hud.monoflac.speaker_mode": "3D Speaker Mode",
+  "hud.monoflac.headphone_mode": "Headphone Mode"
+}

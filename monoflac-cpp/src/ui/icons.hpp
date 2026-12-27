@@ -52,7 +52,8 @@ enum class IconId {
     NowPlaying,
     Expand,
     Collapse,
-    BoxSelect
+    BoxSelect,
+    Remote
 };
 
 namespace icons {
@@ -457,6 +458,14 @@ inline void paint(QPainter* painter, const QRectF& rect, IconId id, const QColor
             painter->setPen(Qt::NoPen);
             painter->setBrush(fill);
             painter->drawRoundedRect(QRectF(8.0, 8.0, 8.0, 8.0), 1.5, 1.5);
+            break;
+        }
+        case IconId::Remote: {
+            // Smartphone + wireless wave glyph
+            painter->drawRoundedRect(QRectF(4.0, 4.5, 10.0, 15.0), 2.0, 2.0);
+            painter->drawLine(QPointF(8.0, 16.5), QPointF(10.0, 16.5));
+            painter->drawArc(QRectF(12.2, 8.5, 5.6, 5.6), -45 * 16, 90 * 16);
+            painter->drawArc(QRectF(12.2, 5.5, 9.6, 11.6), -45 * 16, 90 * 16);
             break;
         }
     }

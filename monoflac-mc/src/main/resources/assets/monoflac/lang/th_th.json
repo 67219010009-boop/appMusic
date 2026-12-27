@@ -1,0 +1,22 @@
+{
+  "item.monoflac.phone": "โทรศัพท์ MonoFLAC",
+  "block.monoflac.speaker": "ลำโพงสตูดิโอ MonoFLAC",
+  "item.monoflac.speaker": "ลำโพงสตูดิโอ MonoFLAC",
+  "itemGroup.monoflac": "MonoFLAC",
+  "key.categories.monoflac": "โทรศัพท์ MonoFLAC",
+  "key.monoflac.open_phone": "เปิดโทรศัพท์ MonoFLAC",
+  "key.monoflac.play_pause": "เล่น / หยุดชั่วคราว",
+  "key.monoflac.next_track": "เพลงถัดไป",
+  "key.monoflac.prev_track": "เพลงก่อนหน้า",
+  "key.monoflac.toggle_hud": "เปิด/ปิดแถบเนื้อเพลง HUD",
+  "tooltip.monoflac.phone.hint": "คลิกขวาเพื่อเปิด • กด Shift+คลิกขวาที่ลำโพงเพื่อจับคู่",
+  "tooltip.monoflac.phone.paired": "จับคู่กับลำโพงที่ (%s, %s, %s)",
+  "message.monoflac.speaker_paired": "จับคู่โทรศัพท์ MonoFLAC กับลำโพงที่ (%s, %s, %s) แล้ว",
+  "message.monoflac.speaker_unpaired": "ยกเลิกการจับคู่ลำโพงที่ (%s, %s, %s) แล้ว",
+  "message.monoflac.speaker_not_found": "ไม่พบลำโพงที่จับคู่ไว้ที่ (%s, %s, %s)",
+  "message.monoflac.ffmpeg_missing": "ไม่พบ FFmpeg กรุณาติดตั้ง FFmpeg หรือกำหนด ffmpegPath ในการตั้งค่า MonoFLAC",
+  "screen.monoflac.phone.title": "โทรศัพท์ MonoFLAC",
+  "hud.monoflac.now_playing": "กำลังเล่น",
+  "hud.monoflac.speaker_mode": "โหมดลำโพง 3 มิติ",
+  "hud.monoflac.headphone_mode": "โหมดหูฟัง"
+}

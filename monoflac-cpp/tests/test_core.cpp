@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -19,9 +21,14 @@
 #include "core/lrc_parser.hpp"
 #include "core/metadata.hpp"
 #include "core/playlist_store.hpp"
+#include "core/qr_code.hpp"
+#include "core/remote_server.hpp"
 #include "core/shuffle_queue.hpp"
 
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QTcpSocket>
 #include <QUrl>
 
 using namespace monoflac;
@@ -967,6 +974,171 @@ void testAudioEngineTypedErrorsAndBackwardCompat() {
     std::cout << "[PASS] testAudioEngineTypedErrorsAndBackwardCompat\n";
 }
 
+void testQrCodeEncoding() {
+    auto checkFinder = [](const QrMatrix& m, int ox, int oy) {
+        for (int dy = 0; dy < 7; ++dy) {
+            for (int dx = 0; dx < 7; ++dx) {
+                int dist = std::max(std::abs(dx - 3), std::abs(dy - 3));
+                bool expected_dark = (dist != 2);
+                assert(m.get(ox + dx, oy + dy) == expected_dark);
+            }
+        }
+    };
+
+    const QrMatrix q1 = encodeQrCode("HELLO");
+    assert(q1.size == 21);
+    checkFinder(q1, 0, 0);
+    checkFinder(q1, q1.size - 7, 0);
+    checkFinder(q1, 0, q1.size - 7);
+
+    const std::string uri = RemoteServer::buildPairingUri(
+        "http://192.168.1.50:8765",
+        "http://100.101.102.103:8765",
+        "https://monoflac-demo.trycloudflare.com",
+        "AbCdEf012345");
+    const QrMatrix q2 = encodeQrCode(uri);
+    assert(q2.size >= 37 && q2.size <= 65);
+    assert(static_cast<int>(q2.modules.size()) == q2.size * q2.size);
+    checkFinder(q2, 0, 0);
+    checkFinder(q2, q2.size - 7, 0);
+    checkFinder(q2, 0, q2.size - 7);
+    std::cout << "[PASS] testQrCodeEncoding\n";
+}
+
+QByteArray sendRawHttp(quint16 port, const QByteArray& raw_request) {
+    QTcpSocket client;
+    client.connectToHost(QStringLiteral("127.0.0.1"), port);
+    bool connected = false;
+    for (int i = 0; i < 40; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        if (client.state() == QAbstractSocket::ConnectedState) {
+            connected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(connected);
+    client.write(raw_request);
+    client.flush();
+
+    QByteArray response;
+    for (int i = 0; i < 120; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        response.append(client.readAll());
+        if (client.state() == QAbstractSocket::UnconnectedState) {
+            response.append(client.readAll());
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return response;
+}
+
+void testRemoteServerHelpersAndHttpApi() {
+    assert(RemoteServer::isTailscaleIpv4("100.64.0.1"));
+    assert(RemoteServer::isTailscaleIpv4("100.127.255.254"));
+    assert(!RemoteServer::isTailscaleIpv4("100.63.255.255"));
+    assert(!RemoteServer::isTailscaleIpv4("100.128.0.1"));
+    assert(!RemoteServer::isTailscaleIpv4("192.168.1.10"));
+
+    assert(RemoteServer::extractCloudflareTunnelUrl(
+               "INF +  https://swift-fox-123.trycloudflare.com  |") ==
+           "https://swift-fox-123.trycloudflare.com");
+    assert(RemoteServer::extractCloudflareTunnelUrl("no url here").empty());
+
+    const std::string uri = RemoteServer::buildPairingUri(
+        "http://192.168.1.2:8765/", "http://100.64.1.2:8765", "https://demo.trycloudflare.com", "Tok12345");
+    assert(uri.find("monoflac://pair?") == 0);
+    assert(uri.find("token=Tok12345") != std::string::npos);
+
+    int argc = 0;
+    char* argv[] = {nullptr};
+    QCoreApplication* app = QCoreApplication::instance();
+    std::unique_ptr<QCoreApplication> owned_app;
+    if (!app) {
+        owned_app = std::make_unique<QCoreApplication>(argc, argv);
+        app = owned_app.get();
+    }
+
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / "monoflac_remote_test";
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const std::string wav_path = pathToUtf8(tmp_dir / "tone.wav");
+    writeTestWavFile(wav_path, 1, 44100);
+    std::ifstream wf(utf8Path(wav_path), std::ios::binary);
+    std::string wav_bytes((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
+    assert(wav_bytes.size() > 100);
+
+    PlaylistStore store(pathToUtf8(tmp_dir));
+    TrackInfo t;
+    t.path = wav_path;
+    t.title = "Remote Tone";
+    t.artist = "Test Artist";
+    t.duration = 1.0;
+    t.codec = "WAV";
+    store.insertTracksAt("Default", 0, {t});
+
+    RemoteServer server(&store);
+    server.setToken("SecretTok123");
+    double volume_cb = 1.0;
+    RemoteCallbacks cbs;
+    cbs.get_snapshot = [&]() {
+        RemotePlaybackSnapshot s;
+        s.state = "playing";
+        s.playlist = "Default";
+        s.track_index = 0;
+        s.volume = volume_cb;
+        s.track = t;
+        return s;
+    };
+    cbs.set_volume = [&](double v) { volume_cb = v; };
+    server.setCallbacks(std::move(cbs));
+    assert(server.start(0));
+    const quint16 port = server.port();
+    assert(port > 0);
+
+    // 1. /api/ping works without auth
+    QByteArray ping = sendRawHttp(port, "GET /api/ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert(ping.startsWith("HTTP/1.1 200 OK"));
+    assert(ping.contains("\"ok\":true"));
+
+    // 2. /api/state requires Bearer token
+    QByteArray unauth = sendRawHttp(port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert(unauth.startsWith("HTTP/1.1 401 Unauthorized"));
+
+    QByteArray state = sendRawHttp(
+        port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
+    assert(state.startsWith("HTTP/1.1 200 OK"));
+    assert(state.contains("Remote Tone"));
+
+    // 3. /api/stream Range: bytes=0-63 -> 206 Partial Content matching exact WAV header bytes
+    QByteArray partial = sendRawHttp(
+        port,
+        "GET /api/stream?playlist=Default&index=0&quality=lossless HTTP/1.1\r\n"
+        "Host: localhost\r\nAuthorization: Bearer SecretTok123\r\nRange: bytes=0-63\r\n\r\n");
+    assert(partial.startsWith("HTTP/1.1 206 Partial Content"));
+    const int body_off = partial.indexOf("\r\n\r\n");
+    assert(body_off > 0);
+    const QByteArray pbody = partial.mid(body_off + 4);
+    assert(pbody.size() == 64);
+    assert(pbody == QByteArray(wav_bytes.data(), 64));
+
+    // 4. POST /api/control/volume updates callback
+    const QByteArray vol_body = "{\"volume\":0.42}";
+    QByteArray vol_resp = sendRawHttp(
+        port,
+        "POST /api/control/volume HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer SecretTok123\r\nContent-Type: application/json\r\n"
+        "Content-Length: " + QByteArray::number(vol_body.size()) + "\r\n\r\n" + vol_body);
+    assert(vol_resp.startsWith("HTTP/1.1 200 OK"));
+    assert(std::abs(volume_cb - 0.42) < 1e-3);
+
+    server.stop();
+    fs::remove_all(tmp_dir);
+    std::cout << "[PASS] testRemoteServerHelpersAndHttpApi\n";
+}
+
 }  // namespace
 
 int main() {
@@ -986,6 +1158,8 @@ int main() {
     testShuffleQueueFullCycleHistoryAndExclusions();
     testAppSettingsExtendedPersistenceAndClamping();
     testAudioEngineTypedErrorsAndBackwardCompat();
+    testQrCodeEncoding();
+    testRemoteServerHelpersAndHttpApi();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;
 }

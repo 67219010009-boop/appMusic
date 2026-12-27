@@ -11,8 +11,8 @@ MOC ?= $(shell \
 		if [ -n "$$p" ] && [ -x "$$p" ]; then echo "$$p"; break; fi; \
 	done)
 
-PKGS := Qt6Widgets Qt6DBus libavformat libavcodec libswresample libavutil alsa
-CORE_PKGS := Qt6Core libavformat libavcodec libswresample libavutil alsa
+PKGS := Qt6Widgets Qt6DBus Qt6Network libavformat libavcodec libswresample libavutil alsa
+CORE_PKGS := Qt6Core Qt6Network libavformat libavcodec libswresample libavutil alsa
 
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -fPIC -DMONOFLAC_ENABLE_MPRIS -Isrc $(shell pkg-config --cflags $(PKGS))
 LDFLAGS := $(shell pkg-config --libs $(PKGS)) -lpthread
@@ -21,7 +21,7 @@ BUILD_DIR := build
 TARGET := monoflac
 TEST_TARGET := $(BUILD_DIR)/test_core
 
-MOC_HEADERS := src/core/mpris.hpp src/ui/eq_panel.hpp src/ui/lyrics_view.hpp src/ui/track_hover_card.hpp src/ui/widgets.hpp src/ui/main_window.hpp
+MOC_HEADERS := src/core/mpris.hpp src/core/remote_server.hpp src/ui/eq_panel.hpp src/ui/lyrics_view.hpp src/ui/remote_dialog.hpp src/ui/track_hover_card.hpp src/ui/widgets.hpp src/ui/main_window.hpp
 MOC_SRCS := $(patsubst src/%.hpp,$(BUILD_DIR)/moc_%.cpp,$(MOC_HEADERS))
 
 SRCS := \
@@ -32,8 +32,10 @@ SRCS := \
 	src/core/playlist_store.cpp \
 	src/core/audio_engine.cpp \
 	src/core/mpris.cpp \
+	src/core/remote_server.cpp \
 	src/ui/eq_panel.cpp \
 	src/ui/lyrics_view.cpp \
+	src/ui/remote_dialog.cpp \
 	src/ui/track_hover_card.cpp \
 	src/ui/widgets.cpp \
 	src/ui/main_window.cpp
@@ -62,7 +64,7 @@ $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.cpp
 test: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
-$(TEST_TARGET): tests/test_core.cpp src/core/equalizer.cpp src/core/lrc_parser.cpp src/core/metadata.cpp src/core/playlist_store.cpp src/core/audio_engine.cpp
+$(TEST_TARGET): tests/test_core.cpp src/core/equalizer.cpp src/core/lrc_parser.cpp src/core/metadata.cpp src/core/playlist_store.cpp src/core/audio_engine.cpp src/core/remote_server.cpp $(BUILD_DIR)/moc_core/remote_server.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -fPIC -Isrc $(shell pkg-config --cflags $(CORE_PKGS)) $^ -o $@ $(shell pkg-config --libs $(CORE_PKGS)) -lpthread
 

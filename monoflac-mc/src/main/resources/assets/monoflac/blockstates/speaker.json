@@ -1,0 +1,12 @@
+{
+  "variants": {
+    "facing=north,playing=false": { "model": "monoflac:block/speaker" },
+    "facing=north,playing=true": { "model": "monoflac:block/speaker" },
+    "facing=east,playing=false": { "model": "monoflac:block/speaker", "y": 90 },
+    "facing=east,playing=true": { "model": "monoflac:block/speaker", "y": 90 },
+    "facing=south,playing=false": { "model": "monoflac:block/speaker", "y": 180 },
+    "facing=south,playing=true": { "model": "monoflac:block/speaker", "y": 180 },
+    "facing=west,playing=false": { "model": "monoflac:block/speaker", "y": 270 },
+    "facing=west,playing=true": { "model": "monoflac:block/speaker", "y": 270 }
+  }
+}

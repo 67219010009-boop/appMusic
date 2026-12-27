@@ -240,6 +240,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     refreshPlaylistTabs();
     loadActivePlaylistTable();
+    setupRemoteServer(settings);
 
     // Audio engine callbacks marshaled safely to Qt UI thread with generation guard
     auto state = async_state_;
@@ -573,6 +574,13 @@ void MainWindow::buildUi() {
     });
     top_layout->addWidget(btn_lrc_toggle_);
 
+    btn_remote_ = new QPushButton(QStringLiteral("Remote"), top_bar);
+    configureBarButton(btn_remote_);
+    btn_remote_->setIconSize(QSize(15, 15));
+    btn_remote_->setToolTip(QStringLiteral("Phone Remote & Streaming (LAN / Tailscale / Cloudflare Tunnel)"));
+    connect(btn_remote_, &QPushButton::clicked, this, &MainWindow::openRemoteDialog);
+    top_layout->addWidget(btn_remote_);
+
     btn_about_ = new QPushButton(top_bar);
     configureBarButton(btn_about_, "icon");
     btn_about_->setFixedSize(30, 30);
@@ -584,6 +592,7 @@ void MainWindow::buildUi() {
 
     updateEqToggleUi(false);
     updateLyricsToggleUi(false);
+    updateRemoteToggleUi(false);
 
     root->addWidget(top_bar);
 
@@ -1365,6 +1374,143 @@ void MainWindow::updateLyricsToggleUi(bool visible) {
         15));
 }
 
+void MainWindow::updateRemoteToggleUi(bool running) {
+    if (!btn_remote_) return;
+    btn_remote_->setProperty("active", running);
+    repolish(btn_remote_);
+    btn_remote_->setIcon(icons::icon(
+        IconId::Remote,
+        running ? theme::accent() : theme::textSecondary(),
+        15));
+    btn_remote_->setToolTip(running
+        ? QStringLiteral("Phone Remote: Running (port %1)\nClick to show QR Code, Tailscale & Tunnel").arg(remote_server_ ? remote_server_->port() : 0)
+        : QStringLiteral("Phone Remote & Streaming (LAN / Tailscale / Cloudflare Tunnel)"));
+}
+
+void MainWindow::openRemoteDialog() {
+    if (!remote_server_) return;
+    if (!remote_dialog_) {
+        remote_dialog_ = new RemoteDialog(remote_server_, this);
+        connect(remote_dialog_, &RemoteDialog::settingsChanged, this, &MainWindow::saveAllSettings);
+    }
+    remote_dialog_->show();
+    remote_dialog_->raise();
+    remote_dialog_->activateWindow();
+}
+
+void MainWindow::setupRemoteServer(const AppSettings& settings) {
+    remote_server_ = new RemoteServer(&store_, this);
+    remote_server_->setToken(settings.remote_token);
+    remote_server_->setCustomTunnelUrl(settings.remote_tunnel_url);
+
+    RemoteCallbacks cbs;
+    cbs.get_snapshot = [this]() {
+        RemotePlaybackSnapshot snap;
+        const PlaybackState st = engine_.state();
+        snap.state = (st == PlaybackState::Playing) ? "playing" :
+                     (st == PlaybackState::Paused) ? "paused" : "stopped";
+        snap.playlist = playing_playlist_;
+        snap.track_index = current_track_index_;
+        snap.position = engine_.position();
+        snap.duration = effectiveDuration();
+        snap.volume = engine_.volume();
+        snap.play_mode = play_mode_;
+        snap.shuffle = shuffle_mode_;
+        EqState eq = engine_.equalizer().getState();
+        snap.eq_enabled = eq.enabled;
+        snap.eq_preset = eq_panel_ ? eq_panel_->presetName() : "Flat";
+        snap.pc_muted = (vol_slider_ && vol_slider_->value() == 0);
+        snap.output_label = output_label_;
+        const auto& list = store_.tracks(playing_playlist_);
+        if (current_track_index_ >= 0 && current_track_index_ < static_cast<int>(list.size())) {
+            snap.track = list[static_cast<size_t>(current_track_index_)];
+        }
+        return snap;
+    };
+    cbs.play_track = [this](const std::string& playlist, int index, double position_sec) {
+        consecutive_error_skips_ = 0;
+        const std::string pl = playlist.empty() ? store_.activePlaylistName() : playlist;
+        if (playTrackAtIndex(index, pl) && position_sec > 0.1) {
+            engine_.seek(position_sec);
+            lbl_elapsed_->setText(QString::fromStdString(formatSeconds(position_sec)));
+            const double dur = effectiveDuration();
+            if (dur > 0.0) {
+                seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(position_sec / dur, 0.0, 1.0) * 1000.0)));
+            }
+            if (lyrics_view_) lyrics_view_->setPlaybackClock(position_sec, engine_.isPlaying());
+        }
+    };
+    cbs.play = [this]() {
+        if (!engine_.isPlaying()) togglePlayPause();
+    };
+    cbs.pause = [this]() {
+        if (engine_.isPlaying()) engine_.pause();
+    };
+    cbs.toggle_play_pause = [this]() { togglePlayPause(); };
+    cbs.stop = [this]() { stopPlayback(); };
+    cbs.next = [this]() { playNext(false); };
+    cbs.previous = [this]() { playPrevious(); };
+    cbs.seek = [this](double pos_sec) {
+        const double dur = effectiveDuration();
+        if (engine_.state() == PlaybackState::Stopped || dur <= 0.0) return;
+        seekToFraction(std::clamp(pos_sec / dur, 0.0, 1.0));
+    };
+    cbs.set_volume = [this](double vol) {
+        const int pct = std::clamp(static_cast<int>(std::llround(vol * 100.0)), 0, 100);
+        if (pct > 0) pre_mute_vol_ = pct / 100.0;
+        vol_slider_->setValue(pct);
+        saveAllSettings();
+    };
+    cbs.set_mode = [this](int pm, bool sh) {
+        play_mode_ = std::clamp(pm, 0, 2);
+        shuffle_mode_ = sh;
+        updatePlayModeUi();
+        updateShuffleUi();
+        if (mpris_) {
+            mpris_->updateLoopStatus(playModeToMprisLoop(play_mode_));
+            mpris_->updateShuffle(shuffle_mode_);
+        }
+        saveAllSettings();
+    };
+    cbs.set_eq = [this](bool en, const std::string& preset) {
+        engine_.equalizer().setEnabled(en);
+        EqState eq = engine_.equalizer().getState();
+        std::string chosen = preset.empty() ? (eq_panel_ ? eq_panel_->presetName() : "Flat") : preset;
+        if (!preset.empty()) {
+            for (const auto& p : getEqPresets()) {
+                if (p.name == preset) {
+                    eq.bands = p.gains;
+                    engine_.equalizer().setBands(p.gains);
+                    chosen = p.name;
+                    break;
+                }
+            }
+        }
+        if (eq_panel_) eq_panel_->setState(en, eq.preamp_db, eq.bands, chosen);
+        saveAllSettings();
+    };
+    cbs.set_muted = [this](bool muted) {
+        if (muted && vol_slider_->value() > 0) {
+            pre_mute_vol_ = vol_slider_->value() / 100.0;
+            vol_slider_->setValue(0);
+            saveAllSettings();
+        } else if (!muted && vol_slider_->value() == 0) {
+            vol_slider_->setValue(static_cast<int>(std::llround((pre_mute_vol_ > 0.0 ? pre_mute_vol_ : 0.5) * 100.0)));
+            saveAllSettings();
+        }
+    };
+    remote_server_->setCallbacks(std::move(cbs));
+
+    connect(remote_server_, &RemoteServer::runningChanged, this, [this](bool running, quint16) {
+        updateRemoteToggleUi(running);
+    });
+
+    if (settings.remote_enabled) {
+        remote_server_->start(static_cast<quint16>(std::clamp(settings.remote_port, 1024, 65535)));
+    }
+    updateRemoteToggleUi(remote_server_->isRunning());
+}
+
 void MainWindow::updatePlayModeUi() {
     const bool active = (play_mode_ != 0);
     if (play_mode_ == 0) {
@@ -1492,6 +1638,12 @@ void MainWindow::saveAllSettings() {
     s.lyrics_show_romaji = lyrics_show_romaji_;
     s.lyrics_show_th = lyrics_show_th_;
     s.lyrics_show_en = lyrics_show_en_;
+    if (remote_server_) {
+        s.remote_enabled = remote_server_->isRunning();
+        s.remote_port = remote_server_->isRunning() ? remote_server_->port() : 8765;
+        s.remote_token = remote_server_->token();
+        s.remote_tunnel_url = remote_server_->customTunnelUrl();
+    }
     store_.saveSettings(s);
 }
 
@@ -2487,10 +2639,14 @@ void MainWindow::changeEvent(QEvent* event) {
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (table_) table_->cancelHover();
     if (hover_card_) hover_card_->hideCard();
-    engine_.stop();
-    if (mpris_) mpris_->stop();
     store_.save();
     saveAllSettings();
+    if (remote_server_) {
+        remote_server_->stopQuickTunnel();
+        remote_server_->stop();
+    }
+    engine_.stop();
+    if (mpris_) mpris_->stop();
     QMainWindow::closeEvent(event);
 }
 

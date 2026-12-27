@@ -30,6 +30,10 @@ struct AppSettings {
     bool lyrics_show_romaji = true;
     bool lyrics_show_th = true;
     bool lyrics_show_en = false;
+    bool remote_enabled = false;
+    int remote_port = 8765;
+    std::string remote_token;
+    std::string remote_tunnel_url;
 };
 
 class PlaylistStore {

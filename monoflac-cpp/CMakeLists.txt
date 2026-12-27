@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 if(UNIX AND NOT APPLE)
     find_package(Qt6 REQUIRED COMPONENTS DBus)
 endif()
@@ -29,6 +29,8 @@ set(CORE_SOURCES
     src/core/metadata.cpp
     src/core/playlist_store.cpp
     src/core/audio_engine.cpp
+    src/core/remote_server.cpp
+    src/core/remote_server.hpp
 )
 
 set(APP_SOURCES
@@ -40,6 +42,8 @@ set(APP_SOURCES
     src/ui/eq_panel.hpp
     src/ui/lyrics_view.cpp
     src/ui/lyrics_view.hpp
+    src/ui/remote_dialog.cpp
+    src/ui/remote_dialog.hpp
     src/ui/track_hover_card.cpp
     src/ui/track_hover_card.hpp
     src/ui/widgets.cpp
@@ -58,6 +62,7 @@ target_link_libraries(MonoFLAC PRIVATE
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
+    Qt6::Network
     PkgConfig::FFMPEG
 )
 
@@ -87,6 +92,7 @@ add_executable(test_core
 target_include_directories(test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_core PRIVATE
     Qt6::Core
+    Qt6::Network
     PkgConfig::FFMPEG
 )
 

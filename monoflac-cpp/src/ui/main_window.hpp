@@ -18,9 +18,11 @@
 #include "core/audio_engine.hpp"
 #include "core/mpris.hpp"
 #include "core/playlist_store.hpp"
+#include "core/remote_server.hpp"
 #include "core/shuffle_queue.hpp"
 #include "ui/eq_panel.hpp"
 #include "ui/lyrics_view.hpp"
+#include "ui/remote_dialog.hpp"
 #include "ui/track_hover_card.hpp"
 #include "ui/widgets.hpp"
 
@@ -57,6 +59,9 @@ private:
     void updateVolumeUi(int vol_pct);
     void updateEqToggleUi(bool visible);
     void updateLyricsToggleUi(bool visible);
+    void updateRemoteToggleUi(bool running);
+    void openRemoteDialog();
+    void setupRemoteServer(const AppSettings& settings);
     void updatePlayModeUi();
     void updateShuffleUi();
     void toggleDragSelectMode();
@@ -101,6 +106,8 @@ private:
     PlaylistStore store_;
     ShuffleQueue shuffle_queue_;
     MprisService* mpris_ = nullptr;
+    RemoteServer* remote_server_ = nullptr;
+    RemoteDialog* remote_dialog_ = nullptr;
     std::shared_ptr<AsyncState> async_state_;
 
     std::string playing_playlist_ = "Default";
@@ -141,6 +148,7 @@ private:
     QLabel* lbl_vol_pct_ = nullptr;
     QPushButton* btn_eq_toggle_ = nullptr;
     QPushButton* btn_lrc_toggle_ = nullptr;
+    QPushButton* btn_remote_ = nullptr;
     QPushButton* btn_about_ = nullptr;
 
     // Tab bar row

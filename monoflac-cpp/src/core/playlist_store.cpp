@@ -452,6 +452,10 @@ AppSettings PlaylistStore::loadSettings() const {
             s.lyrics_show_romaji = o.value("lyrics_show_romaji").toBool(true);
             s.lyrics_show_th = o.value("lyrics_show_th").toBool(true);
             s.lyrics_show_en = o.value("lyrics_show_en").toBool(false);
+            s.remote_enabled = o.value("remote_enabled").toBool(false);
+            s.remote_port = std::clamp(o.value("remote_port").toInt(8765), 1024, 65535);
+            s.remote_token = o.value("remote_token").toString().toStdString();
+            s.remote_tunnel_url = o.value("remote_tunnel_url").toString().toStdString();
             QJsonArray bands = o.value("eq_bands").toArray();
             if (bands.size() == kEqBandCount) {
                 for (int i = 0; i < kEqBandCount; ++i) {
@@ -483,6 +487,10 @@ void PlaylistStore::saveSettings(const AppSettings& s) const {
     o["lyrics_show_romaji"] = s.lyrics_show_romaji;
     o["lyrics_show_th"] = s.lyrics_show_th;
     o["lyrics_show_en"] = s.lyrics_show_en;
+    o["remote_enabled"] = s.remote_enabled;
+    o["remote_port"] = std::clamp(s.remote_port, 1024, 65535);
+    o["remote_token"] = QString::fromStdString(s.remote_token);
+    o["remote_tunnel_url"] = QString::fromStdString(s.remote_tunnel_url);
     QJsonArray bands;
     for (double g : s.eq_bands) bands.append(g);
     o["eq_bands"] = bands;
