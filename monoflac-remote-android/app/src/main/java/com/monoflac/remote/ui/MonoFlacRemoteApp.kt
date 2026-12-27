@@ -6,8 +6,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,6 +40,9 @@ import java.util.Locale
 fun MonoFlacRemoteApp(vm: MainViewModel) {
     val state by vm.uiState.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    val playlistScrollStates = remember { mutableMapOf<String, LazyListState>() }
+    val playlistChipState = rememberLazyListState()
+    val currentPlaylistListState = playlistScrollStates.getOrPut(state.selectedPlaylist) { LazyListState() }
 
     if (state.showQrScanner) {
         QrScannerScreen(
@@ -57,25 +62,46 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = MonoColors.Surface, tonalElevation = 0.dp) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Rounded.GraphicEq, contentDescription = "Now Playing") },
-                    label = { Text("Playing") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Playlists") },
-                    label = { Text("Playlists") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Rounded.Lyrics, contentDescription = "Lyrics") },
-                    label = { Text("Lyrics") }
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MonoColors.Surface)
+            ) {
+                if (selectedTab != 0 && state.displayedTrackIndex >= 0 && state.displayedTrack.title.isNotBlank()) {
+                    MiniPlayerBar(
+                        state = state,
+                        coverUrl = vm.coverUrlFor(
+                            state.displayedPlaylist,
+                            state.displayedTrackIndex,
+                            state.displayedTrack
+                        ),
+                        clockFlow = vm.clock,
+                        onOpenNowPlaying = { selectedTab = 0 },
+                        onPrevious = { vm.previousTrack() },
+                        onTogglePlayPause = { vm.togglePlayPause() },
+                        onNext = { vm.nextTrack() }
+                    )
+                }
+                NavigationBar(containerColor = MonoColors.Surface, tonalElevation = 0.dp) {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Rounded.GraphicEq, contentDescription = "Now Playing") },
+                        label = { Text("Playing") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Playlists") },
+                        label = { Text("Playlists") }
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Rounded.Lyrics, contentDescription = "Lyrics") },
+                        label = { Text("Lyrics") }
+                    )
+                }
             }
         }
     ) { padding ->
@@ -86,7 +112,12 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
         ) {
             when (selectedTab) {
                 0 -> NowPlayingTab(state, vm)
-                1 -> PlaylistsTab(state, vm, onTrackPicked = { selectedTab = 0 })
+                1 -> PlaylistsTab(
+                    state = state,
+                    vm = vm,
+                    listState = currentPlaylistListState,
+                    chipListState = playlistChipState
+                )
                 2 -> AppleMusicLyricsView(
                     track = state.displayedTrack,
                     coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex, state.displayedTrack),
@@ -451,7 +482,155 @@ private fun SeekBarSection(
 }
 
 @Composable
-private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked: () -> Unit) {
+private fun MiniPlayerBar(
+    state: RemoteUiState,
+    coverUrl: String?,
+    clockFlow: StateFlow<PlaybackClock>,
+    onOpenNowPlaying: () -> Unit,
+    onPrevious: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit
+) {
+    val track = state.displayedTrack
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MonoColors.Background)
+            .border(1.dp, MonoColors.Border, RoundedCornerShape(12.dp))
+            .clickable(onClick = onOpenNowPlaying)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MonoColors.Surface)
+                    .border(1.dp, MonoColors.Border, RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Album,
+                    contentDescription = null,
+                    tint = MonoColors.TextMuted,
+                    modifier = Modifier.size(22.dp)
+                )
+                if (coverUrl != null) {
+                    AsyncImage(
+                        model = coverUrl,
+                        contentDescription = "Album Art",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    track.title,
+                    color = MonoColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    track.artist.ifBlank { state.statusMessage },
+                    color = MonoColors.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onPrevious,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.SkipPrevious,
+                    contentDescription = "Previous",
+                    tint = MonoColors.TextPrimary,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            IconButton(
+                onClick = onTogglePlayPause,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    if (state.displayedIsPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = "Play/Pause",
+                    tint = MonoColors.Accent,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            IconButton(
+                onClick = onNext,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.SkipNext,
+                    contentDescription = "Next",
+                    tint = MonoColors.TextPrimary,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+        MiniPlayerProgressBar(
+            clockFlow = clockFlow,
+            fallbackDuration = state.displayedDurationSec
+        )
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    clockFlow: StateFlow<PlaybackClock>,
+    fallbackDuration: Double
+) {
+    val clock by clockFlow.collectAsState()
+    var livePosSec by remember { mutableDoubleStateOf(clock.currentPosSec(SystemClock.elapsedRealtime())) }
+    LaunchedEffect(clock) {
+        livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+        if (clock.isPlaying) {
+            while (true) {
+                withFrameNanos {
+                    livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+                }
+            }
+        }
+    }
+    val dur = (if (clock.durationSec > 0.0) clock.durationSec else fallbackDuration).coerceAtLeast(0.0)
+    val frac = if (dur > 0.0) (livePosSec / dur).toFloat().coerceIn(0f, 1f) else 0f
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .background(MonoColors.Border.copy(alpha = 0.5f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .fillMaxWidth(frac)
+                .background(MonoColors.Accent)
+        )
+    }
+}
+
+@Composable
+private fun PlaylistsTab(
+    state: RemoteUiState,
+    vm: MainViewModel,
+    listState: LazyListState,
+    chipListState: LazyListState
+) {
     LaunchedEffect(state.activeBaseUrl) {
         if (state.activeBaseUrl.isNotBlank()) vm.refreshPlaylists()
     }
@@ -467,7 +646,7 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp)) {
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyRow(state = chipListState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.playlists, key = { it.name }) { pl ->
                 FilterChip(
                     selected = pl.name == state.selectedPlaylist,
@@ -496,7 +675,7 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
         }
         Spacer(Modifier.height(8.dp))
 
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             items(
                 items = filtered,
                 key = { "${state.selectedPlaylist}-${it.index}" },
@@ -511,7 +690,6 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
                         .background(if (isCurrent) MonoColors.AccentSoft else Color.Transparent)
                         .clickable {
                             vm.playTrack(track, state.selectedPlaylist)
-                            onTrackPicked()
                         }
                         .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
