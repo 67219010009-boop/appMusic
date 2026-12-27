@@ -2,6 +2,8 @@ package com.monoflac.remote
 
 import com.monoflac.remote.data.*
 import com.monoflac.remote.ui.extractTightYPlane
+import com.monoflac.remote.ui.springStep
+import com.monoflac.remote.ui.syllableProgress
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -155,5 +157,21 @@ class RemoteCoreTest {
         assertNotEquals(t1.cacheTag, t2.cacheTag)
         assertNotEquals(t1.cacheTag, t3.cacheTag)
         assertNotEquals(t1.cacheTag, t4.cacheTag)
+    }
+
+    @Test
+    fun lyricsSpringStepAndSyllableProgressBehaveCorrectly() {
+        // Spring converges smoothly and snaps below 0.35px
+        val s1 = springStep(current = 0f, target = 100f, rate = 8.5, dtSec = 0.016)
+        assertTrue(s1 > 0f && s1 < 100f)
+        val s2 = springStep(current = 99.8f, target = 100f, rate = 8.5, dtSec = 0.016)
+        assertEquals(100f, s2, 0.0001f)
+
+        // Syllable progress clamps properly and guards short durations
+        assertEquals(0f, syllableProgress(displayTime = 9.5, startSec = 10.0, endSec = 12.0), 0.0001f)
+        assertEquals(0.5f, syllableProgress(displayTime = 11.0, startSec = 10.0, endSec = 12.0), 0.0001f)
+        assertEquals(1f, syllableProgress(displayTime = 13.0, startSec = 10.0, endSec = 12.0), 0.0001f)
+        // Zero-duration span floors to 0.06s
+        assertEquals(0.5f, syllableProgress(displayTime = 10.03, startSec = 10.0, endSec = 10.0), 0.001f)
     }
 }
