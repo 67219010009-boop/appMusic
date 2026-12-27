@@ -82,4 +82,24 @@ class RemoteCoreTest {
         assertEquals(0f, LyricsPayload.computeWordProgress(payload.lines[0].words[1], 11.0), 0.01f)
         assertEquals(1f, LyricsPayload.computeWordProgress(payload.lines[0].words[0], 13.0), 0.01f)
     }
+
+    @Test
+    fun playbackClockInterpolatesAndClamps() {
+        val playing = PlaybackClock(anchorPosSec = 10.0, anchorRealtimeMs = 1000L, durationSec = 12.0, isPlaying = true)
+        assertEquals(10.0, playing.currentPosSec(1000L), 0.001)
+        assertEquals(10.75, playing.currentPosSec(1750L), 0.001)
+        assertEquals(12.0, playing.currentPosSec(5000L), 0.001)
+
+        val paused = playing.copy(isPlaying = false)
+        assertEquals(10.0, paused.currentPosSec(5000L), 0.001)
+    }
+
+    @Test
+    fun playerStateDiscreteComparisonIgnoresPositionOnly() {
+        val a = PlayerState(state = "playing", position = 10.0, track = TrackSummary(index = 0, title = "Song"))
+        val b = a.copy(position = 11.5)
+        val c = a.copy(state = "paused")
+        assertTrue(a.sameDiscreteStateAs(b))
+        assertFalse(a.sameDiscreteStateAs(c))
+    }
 }

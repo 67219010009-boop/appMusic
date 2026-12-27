@@ -62,6 +62,8 @@ private:
     void updateRemoteToggleUi(bool running);
     void openRemoteDialog();
     void setupRemoteServer(const AppSettings& settings);
+    void applyPhoneMirrorSync(bool active, const std::string& playlist, int index, double position_sec, bool playing);
+    void loadTrackVisualsAsync(const std::string& target_pl, int index, const TrackInfo& track, uint64_t gen, bool for_mirror);
     void updatePlayModeUi();
     void updateShuffleUi();
     void toggleDragSelectMode();
@@ -121,6 +123,10 @@ private:
     int active_scans_ = 0;
     uint64_t hover_probe_id_ = 0;
     double known_track_duration_ = 0.0;
+    bool phone_mirror_active_ = false;
+    double phone_mirror_pos_ = 0.0;
+    bool phone_mirror_playing_ = false;
+    uint64_t phone_mirror_visual_gen_ = 0;
     int play_mode_ = 1;  // 0 = Off, 1 = Loop All, 2 = Repeat One
     bool shuffle_mode_ = false;
     bool is_seeking_ = false;

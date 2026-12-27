@@ -43,6 +43,7 @@ struct RemoteCallbacks {
     std::function<void(int play_mode, bool shuffle)> set_mode;
     std::function<void(bool enabled, const std::string& preset)> set_eq;
     std::function<void(bool muted)> set_muted;
+    std::function<void(bool active, const std::string& playlist, int index, double position_sec, bool playing)> sync_phone_playback;
 };
 
 class RemoteServer : public QObject {

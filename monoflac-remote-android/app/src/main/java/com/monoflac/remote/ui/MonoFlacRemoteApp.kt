@@ -1,5 +1,6 @@
 package com.monoflac.remote.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,10 +8,12 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,16 +22,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.monoflac.remote.data.*
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,7 +65,7 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.QueueMusic, contentDescription = "Playlists") },
+                    icon = { Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Playlists") },
                     label = { Text("Playlists") }
                 )
                 NavigationBarItem(
@@ -84,7 +85,18 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
             when (selectedTab) {
                 0 -> NowPlayingTab(state, vm)
                 1 -> PlaylistsTab(state, vm, onTrackPicked = { selectedTab = 0 })
-                2 -> LyricsTab(state, vm)
+                2 -> AppleMusicLyricsView(
+                    track = state.displayedTrack,
+                    coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex),
+                    okHttp = vm.api.okHttp,
+                    lyrics = state.lyrics,
+                    clockFlow = vm.clock,
+                    showRomaji = state.showRomaji,
+                    showThai = state.showThai,
+                    showEnglish = state.showEnglish,
+                    onToggleSubtitle = { vm.toggleSubtitle(it) },
+                    onSeek = { vm.seekTo(it) }
+                )
             }
         }
     }
@@ -197,9 +209,6 @@ private fun TopHeaderBar(
 private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
     val track = state.displayedTrack
     val coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex)
-    val dur = state.displayedDurationSec.coerceAtLeast(0.0)
-    var draggingPos by remember { mutableStateOf<Float?>(null) }
-    val posFrac = if (dur > 0.0) (state.displayedPositionSec / dur).toFloat().coerceIn(0f, 1f) else 0f
 
     Column(
         modifier = Modifier
@@ -287,27 +296,11 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
         }
 
         Spacer(Modifier.height(10.dp))
-        Slider(
-            value = draggingPos ?: posFrac,
-            onValueChange = { draggingPos = it },
-            onValueChangeFinished = {
-                draggingPos?.let { vm.seekTo(it * dur) }
-                draggingPos = null
-            },
-            colors = SliderDefaults.colors(
-                thumbColor = MonoColors.Accent,
-                activeTrackColor = MonoColors.Accent,
-                inactiveTrackColor = MonoColors.Border
-            )
+        SeekBarSection(
+            clockFlow = vm.clock,
+            fallbackDuration = state.displayedDurationSec,
+            onSeek = { vm.seekTo(it) }
         )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(
-                formatDuration((draggingPos?.toDouble() ?: posFrac.toDouble()) * dur),
-                color = MonoColors.TextMuted,
-                fontSize = 12.sp
-            )
-            Text(formatDuration(dur), color = MonoColors.TextMuted, fontSize = 12.sp)
-        }
 
         Spacer(Modifier.height(8.dp))
         Row(
@@ -350,14 +343,13 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
             }
         }
 
-        // PC Volume Slider (shown when controlling PC)
         if (state.outputMode == OutputMode.PC) {
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 IconButton(onClick = { vm.togglePcMute() }) {
                     Icon(
                         if (state.playerState.pcMuted || state.playerState.volume <= 0.01)
-                            Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = "Mute",
                         tint = MonoColors.TextSecondary
                     )
@@ -383,10 +375,58 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
         } else {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Streaming to Phone (${state.config.streamQuality.resolveForRoute(state.activeRoute).uppercase()})",
+                "Streaming to Phone (${state.config.streamQuality.resolveForRoute(state.activeRoute).uppercase()}) • Synced to PC",
                 color = MonoColors.TextMuted,
                 fontSize = 12.sp
             )
+        }
+    }
+}
+
+@Composable
+private fun SeekBarSection(
+    clockFlow: StateFlow<PlaybackClock>,
+    fallbackDuration: Double,
+    onSeek: (Double) -> Unit
+) {
+    val clock by clockFlow.collectAsState()
+    var livePosSec by remember { mutableDoubleStateOf(clock.currentPosSec(SystemClock.elapsedRealtime())) }
+    LaunchedEffect(clock) {
+        livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+        if (clock.isPlaying) {
+            while (true) {
+                withFrameNanos {
+                    livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+                }
+            }
+        }
+    }
+
+    val dur = (if (clock.durationSec > 0.0) clock.durationSec else fallbackDuration).coerceAtLeast(0.0)
+    var draggingPos by remember { mutableStateOf<Float?>(null) }
+    val posFrac = if (dur > 0.0) (livePosSec / dur).toFloat().coerceIn(0f, 1f) else 0f
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Slider(
+            value = draggingPos ?: posFrac,
+            onValueChange = { draggingPos = it },
+            onValueChangeFinished = {
+                draggingPos?.let { onSeek(it * dur) }
+                draggingPos = null
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = MonoColors.Accent,
+                activeTrackColor = MonoColors.Accent,
+                inactiveTrackColor = MonoColors.Border
+            )
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                formatDuration((draggingPos?.toDouble() ?: posFrac.toDouble()) * dur),
+                color = MonoColors.TextMuted,
+                fontSize = 12.sp
+            )
+            Text(formatDuration(dur), color = MonoColors.TextMuted, fontSize = 12.sp)
         }
     }
 }
@@ -405,7 +445,7 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.playlists) { pl ->
+            items(state.playlists, key = { it.name }) { pl ->
                 FilterChip(
                     selected = pl.name == state.selectedPlaylist,
                     onClick = { vm.selectPlaylist(pl.name) },
@@ -425,7 +465,11 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
         Spacer(Modifier.height(8.dp))
 
         LazyColumn(modifier = Modifier.fillMaxSize()) {
-            items(filtered, key = { "${state.selectedPlaylist}-${it.index}" }) { track ->
+            items(
+                items = filtered,
+                key = { "${state.selectedPlaylist}-${it.index}" },
+                contentType = { "track_row" }
+            ) { track ->
                 val isCurrent = state.displayedPlaylist == state.selectedPlaylist &&
                     state.displayedTrackIndex == track.index
                 Row(
@@ -463,77 +507,6 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
                         )
                     }
                     Text(formatDuration(track.duration), color = MonoColors.TextMuted, fontSize = 12.sp)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LyricsTab(state: RemoteUiState, vm: MainViewModel) {
-    val activeIdx = state.lyrics.findActiveLineIndex(state.displayedPositionSec)
-
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = state.showRomaji, onClick = { vm.toggleSubtitle("ro") }, label = { Text("RO") })
-            FilterChip(selected = state.showThai, onClick = { vm.toggleSubtitle("th") }, label = { Text("TH") })
-            FilterChip(selected = state.showEnglish, onClick = { vm.toggleSubtitle("en") }, label = { Text("EN") })
-        }
-        Spacer(Modifier.height(10.dp))
-
-        if (state.lyrics.lines.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No lyrics for this track", color = MonoColors.TextMuted)
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                itemsIndexed(state.lyrics.lines) { idx, line ->
-                    val isActive = idx == activeIdx
-                    val alignEnd = line.voice.equals("v2", ignoreCase = true) || line.voice.equals("f", ignoreCase = true)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { if (line.timeSec >= 0.0) vm.seekTo(line.timeSec) }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start
-                    ) {
-                        if (isActive && line.words.isNotEmpty()) {
-                            val rich = buildAnnotatedString {
-                                for (w in line.words) {
-                                    val p = LyricsPayload.computeWordProgress(w, state.displayedPositionSec)
-                                    val col = when {
-                                        p >= 1f -> Color.White
-                                        p > 0f -> MonoColors.Accent
-                                        else -> MonoColors.TextSecondary
-                                    }
-                                    withStyle(SpanStyle(color = col, fontWeight = FontWeight.Bold)) {
-                                        append(w.text)
-                                    }
-                                }
-                            }
-                            Text(rich, fontSize = 19.sp)
-                        } else {
-                            Text(
-                                line.text,
-                                color = if (isActive) Color.White else MonoColors.TextMuted,
-                                fontSize = if (isActive) 19.sp else 16.sp,
-                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
-                            )
-                        }
-                        if (state.showRomaji && line.romaji.isNotBlank()) {
-                            Text(line.romaji, color = MonoColors.TextSecondary, fontSize = 12.sp)
-                        }
-                        if (state.showThai && line.th.isNotBlank()) {
-                            Text(line.th, color = MonoColors.Accent.copy(alpha = if (isActive) 1f else 0.7f), fontSize = 13.sp)
-                        }
-                        if (state.showEnglish && line.en.isNotBlank()) {
-                            Text(line.en, color = MonoColors.TextMuted, fontSize = 12.sp)
-                        }
-                    }
                 }
             }
         }

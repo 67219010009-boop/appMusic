@@ -1411,7 +1411,7 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
                      (st == PlaybackState::Paused) ? "paused" : "stopped";
         snap.playlist = playing_playlist_;
         snap.track_index = current_track_index_;
-        snap.position = engine_.position();
+        snap.position = phone_mirror_active_ ? phone_mirror_pos_ : engine_.position();
         snap.duration = effectiveDuration();
         snap.volume = engine_.volume();
         snap.play_mode = play_mode_;
@@ -1499,6 +1499,9 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
             saveAllSettings();
         }
     };
+    cbs.sync_phone_playback = [this](bool active, const std::string& playlist, int index, double position_sec, bool playing) {
+        applyPhoneMirrorSync(active, playlist, index, position_sec, playing);
+    };
     remote_server_->setCallbacks(std::move(cbs));
 
     connect(remote_server_, &RemoteServer::runningChanged, this, [this](bool running, quint16) {
@@ -1509,6 +1512,181 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         remote_server_->start(static_cast<quint16>(std::clamp(settings.remote_port, 1024, 65535)));
     }
     updateRemoteToggleUi(remote_server_->isRunning());
+}
+
+void MainWindow::applyPhoneMirrorSync(
+    bool active, const std::string& playlist, int index, double position_sec, bool playing) {
+    if (!active) {
+        if (phone_mirror_active_) {
+            phone_mirror_active_ = false;
+            phone_mirror_playing_ = false;
+            const auto& list = store_.tracks(playing_playlist_);
+            if (current_track_index_ >= 0 && current_track_index_ < static_cast<int>(list.size())) {
+                const auto& tr = list[static_cast<size_t>(current_track_index_)];
+                setNowPlayingText(QString::fromStdString(tr.title + " — " + tr.artist), false);
+            }
+            if (lyrics_view_ && !engine_.isPlaying()) {
+                lyrics_view_->setPlaybackClock(engine_.position(), false);
+            }
+        }
+        return;
+    }
+
+    if (engine_.isPlaying()) {
+        engine_.pause();
+    }
+
+    const std::string target_pl = playlist.empty() ? store_.activePlaylistName() : playlist;
+    const auto& list = store_.tracks(target_pl);
+    if (index < 0 || index >= static_cast<int>(list.size())) {
+        return;
+    }
+
+    const TrackInfo track = list[static_cast<size_t>(index)];
+    const bool track_changed = (target_pl != playing_playlist_ || index != current_track_index_ || !phone_mirror_active_);
+
+    phone_mirror_active_ = true;
+    phone_mirror_pos_ = position_sec;
+    phone_mirror_playing_ = playing;
+
+    if (track_changed) {
+        const int prev_active_row = (playing_playlist_ == store_.activePlaylistName()) ? current_track_index_ : -1;
+        playing_playlist_ = target_pl;
+        current_track_index_ = index;
+        known_track_duration_ = track.duration;
+        const QString spec = QString::fromStdString(track.formatSpec());
+        if (lbl_audio_spec_) {
+            lbl_audio_spec_->setText(spec);
+            lbl_audio_spec_->setVisible(!spec.isEmpty());
+        }
+        if (lbl_total_) {
+            lbl_total_->setText(QString::fromStdString(formatSeconds(track.duration)));
+        }
+        if (store_.activePlaylistName() == playing_playlist_) {
+            updateActiveTrackRowVisuals(prev_active_row, index);
+        }
+        loadTrackVisualsAsync(target_pl, index, track, ++phone_mirror_visual_gen_, true);
+    }
+
+    setNowPlayingText(QStringLiteral("Phone • ") + QString::fromStdString(track.title + " — " + track.artist), false);
+    if (lbl_elapsed_ && !is_seeking_ && (!seek_slider_ || !seek_slider_->isDragging())) {
+        lbl_elapsed_->setText(QString::fromStdString(formatSeconds(position_sec)));
+    }
+    const double dur = (track.duration > 0.0) ? track.duration : effectiveDuration();
+    if (dur > 0.0 && seek_slider_ && !is_seeking_ && !seek_slider_->isDragging()) {
+        if (lbl_total_) lbl_total_->setText(QString::fromStdString(formatSeconds(dur)));
+        seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(position_sec / dur, 0.0, 1.0) * 1000.0)));
+    }
+    if (lyrics_view_) {
+        lyrics_view_->setPlaybackClock(position_sec, playing);
+    }
+}
+
+void MainWindow::loadTrackVisualsAsync(
+    const std::string& target_pl, int index, const TrackInfo& track, uint64_t gen, bool for_mirror) {
+    auto state = async_state_;
+    QPointer<MainWindow> self(this);
+    std::string track_path = track.path;
+    std::string track_title = track.title;
+    std::string track_artist = track.artist;
+    std::string track_album = track.album;
+    std::string track_embedded_lyrics = track.embedded_lyrics;
+    const double track_duration = track.duration;
+
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [self, state, gen, for_mirror, target_pl, index, track_duration,
+         track_path = std::move(track_path),
+         track_title = std::move(track_title),
+         track_artist = std::move(track_artist),
+         track_album = std::move(track_album),
+         track_embedded_lyrics = std::move(track_embedded_lyrics)]() mutable {
+            if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto lyrics = loadLyricsForAudioFile(track_path, track_embedded_lyrics);
+            std::string newly_probed_lyrics;
+            if (lyrics.empty() && track_embedded_lyrics.empty()) {
+                TrackInfo probed = extractTrackInfo(track_path);
+                if (!probed.embedded_lyrics.empty()) {
+                    newly_probed_lyrics = probed.embedded_lyrics;
+                    lyrics = loadLyricsForAudioFile(track_path, newly_probed_lyrics);
+                }
+            }
+            if (!state->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto cover_bytes = extractCoverArtBytes(track_path);
+#ifdef MONOFLAC_ENABLE_MPRIS
+            QString art_url = (!for_mirror && !cover_bytes.empty())
+                ? writeMprisCoverArtUrl(track_path, cover_bytes, gen)
+                : QString();
+#else
+            QString art_url;
+#endif
+
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target) return;
+            QMetaObject::invokeMethod(
+                state->target,
+                [self, gen, for_mirror, index, track_duration,
+                 target_pl = std::move(target_pl),
+                 track_path = std::move(track_path),
+                 track_title = std::move(track_title),
+                 track_artist = std::move(track_artist),
+                 track_album = std::move(track_album),
+                 newly_probed_lyrics = std::move(newly_probed_lyrics),
+                 lyrics = std::move(lyrics),
+                 cover_bytes = std::move(cover_bytes),
+                 art_url = std::move(art_url)]() {
+                    MainWindow* win = self.data();
+                    if (!win) return;
+                    if (for_mirror) {
+                        if (!win->phone_mirror_active_ || gen != win->phone_mirror_visual_gen_) return;
+                    } else {
+                        if (gen != win->engine_.playbackGeneration()) return;
+                    }
+
+                    if (!newly_probed_lyrics.empty()) {
+                        const auto names = win->store_.playlistNames();
+                        if (std::find(names.begin(), names.end(), target_pl) != names.end()) {
+                            auto& pl_tracks = win->store_.tracksMut(target_pl);
+                            for (auto& t : pl_tracks) {
+                                if (t.path == track_path && t.embedded_lyrics.empty()) {
+                                    t.embedded_lyrics = newly_probed_lyrics;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (win->lyrics_view_) {
+                        win->lyrics_view_->setTrackVisuals(
+                            QString::fromStdString(track_title),
+                            QString::fromStdString(track_artist),
+                            QString::fromStdString(track_album),
+                            cover_bytes);
+                        win->lyrics_view_->setLyrics(lyrics);
+                        if (for_mirror) {
+                            win->lyrics_view_->setPlaybackClock(
+                                win->phone_mirror_pos_, win->phone_mirror_playing_);
+                        } else {
+                            win->lyrics_view_->setPlaybackClock(
+                                win->engine_.position(), win->engine_.isPlaying());
+                        }
+                    }
+
+                    if (!for_mirror && win->mpris_ && !art_url.isEmpty()) {
+                        win->mpris_->updateMetadata(
+                            QString::fromStdString(track_title),
+                            QString::fromStdString(track_artist),
+                            QString::fromStdString(track_album),
+                            track_duration,
+                            index,
+                            art_url);
+                    }
+                },
+                Qt::QueuedConnection);
+        }));
 }
 
 void MainWindow::updatePlayModeUi() {
@@ -2184,6 +2362,8 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, b
     playing_playlist_ = target_pl;
     current_track_index_ = index;
     known_track_duration_ = track.duration;
+    phone_mirror_active_ = false;
+    phone_mirror_playing_ = false;
     if (switched_playlist) {
         shuffle_queue_.invalidate();
     }
@@ -2320,6 +2500,8 @@ void MainWindow::togglePlayPause() {
     if (engine_.isPlaying()) {
         engine_.pause();
     } else if (engine_.isPaused()) {
+        phone_mirror_active_ = false;
+        phone_mirror_playing_ = false;
         engine_.play();
     } else {
         const auto& list = store_.tracks(playing_playlist_);
@@ -2345,6 +2527,8 @@ void MainWindow::togglePlayPause() {
 
 void MainWindow::stopPlayback() {
     consecutive_error_skips_ = 0;
+    phone_mirror_active_ = false;
+    phone_mirror_playing_ = false;
     engine_.stop();
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     seek_slider_->setValue(0);

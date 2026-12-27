@@ -3,6 +3,7 @@ package com.monoflac.remote.ui
 import android.app.Application
 import android.content.ComponentName
 import android.net.Uri
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.math.abs
 
 data class RouteProbeStatus(
     val lanOk: Boolean? = null,
@@ -45,11 +47,10 @@ data class RemoteUiState(
     val showThai: Boolean = true,
     val showEnglish: Boolean = false,
     val phonePlaying: Boolean = false,
-    val phonePositionSec: Double = 0.0,
-    val phoneDurationSec: Double = 0.0,
     val phoneTrack: TrackSummary? = null,
     val phonePlaylist: String = "Default",
     val phoneTrackIndex: Int = -1,
+    val phoneDurationSec: Double = 0.0,
     val isConnecting: Boolean = false,
     val statusMessage: String = "Tap route badge to pair with PC",
     val probeStatus: RouteProbeStatus = RouteProbeStatus(),
@@ -65,9 +66,6 @@ data class RemoteUiState(
     val displayedTrackIndex: Int
         get() = if (outputMode == OutputMode.PHONE) phoneTrackIndex else playerState.trackIndex
 
-    val displayedPositionSec: Double
-        get() = if (outputMode == OutputMode.PHONE) phonePositionSec else playerState.position
-
     val displayedDurationSec: Double
         get() = if (outputMode == OutputMode.PHONE && phoneDurationSec > 0.0) phoneDurationSec
         else if (outputMode == OutputMode.PHONE && phoneTrack != null) phoneTrack.duration
@@ -79,10 +77,14 @@ data class RemoteUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
-    private val api = MonoFlacApiClient()
+    val api = MonoFlacApiClient()
 
     private val _uiState = MutableStateFlow(RemoteUiState())
     val uiState: StateFlow<RemoteUiState> = _uiState.asStateFlow()
+
+    // Decoupled high-frequency playback clock so ticking time never recomposes lists or chrome.
+    private val _clock = MutableStateFlow(PlaybackClock())
+    val clock: StateFlow<PlaybackClock> = _clock.asStateFlow()
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -90,6 +92,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastLoadedLyricsKey: String = ""
     private var phoneTranscodeOffsetSec: Double = 0.0
     private var phoneActiveQuality: String = "lossless"
+    private var lastMirrorSyncMs: Long = 0L
 
     init {
         val cfg = settings.loadConfig()
@@ -109,6 +112,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun updateClock(posSec: Double, durationSec: Double, isPlaying: Boolean, force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        val cur = _clock.value
+        val predicted = cur.currentPosSec(now)
+        if (!force &&
+            cur.isPlaying == isPlaying &&
+            abs(cur.durationSec - durationSec) < 0.05 &&
+            abs(predicted - posSec) < 0.25
+        ) {
+            return
+        }
+        _clock.value = PlaybackClock(
+            anchorPosSec = posSec.coerceAtLeast(0.0),
+            anchorRealtimeMs = now,
+            durationSec = durationSec.coerceAtLeast(0.0),
+            isPlaying = isPlaying
+        )
+    }
+
     private fun bindMediaController() {
         val app = getApplication<Application>()
         val token = SessionToken(app, ComponentName(app, MonoFlacPlaybackService::class.java))
@@ -120,7 +142,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mediaController = ctrl
                 ctrl.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        _uiState.update { it.copy(phonePlaying = isPlaying) }
+                        val st = _uiState.value
+                        if (st.phonePlaying != isPlaying) {
+                            _uiState.update { it.copy(phonePlaying = isPlaying) }
+                        }
+                        if (st.outputMode == OutputMode.PHONE) {
+                            val pos = currentPhonePositionSec(ctrl)
+                            val dur = if (ctrl.duration > 0L) ctrl.duration / 1000.0 else st.phoneDurationSec
+                            updateClock(pos, dur, isPlaying, force = true)
+                            sendPhoneMirrorSync(active = true, playlist = st.phonePlaylist, index = st.phoneTrackIndex, posSec = pos, playing = isPlaying)
+                        }
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -131,6 +162,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 })
             }
         }, ContextCompat.getMainExecutor(app))
+    }
+
+    private fun currentPhonePositionSec(ctrl: MediaController): Double {
+        val rawPos = ctrl.currentPosition.coerceAtLeast(0L) / 1000.0
+        return if (phoneActiveQuality == "lossless") rawPos else phoneTranscodeOffsetSec + rawPos
+    }
+
+    private fun sendPhoneMirrorSync(active: Boolean, playlist: String, index: Int, posSec: Double, playing: Boolean) {
+        val st = _uiState.value
+        if (st.activeBaseUrl.isBlank()) return
+        lastMirrorSyncMs = SystemClock.elapsedRealtime()
+        viewModelScope.launch {
+            val body = JSONObject()
+                .put("active", active)
+                .put("playlist", playlist)
+                .put("index", index)
+                .put("position", posSec.coerceAtLeast(0.0))
+                .put("playing", playing)
+            api.postControl(st.activeBaseUrl, st.config.token, "sync_phone", body)
+        }
     }
 
     fun applyPairingUri(raw: String): Boolean {
@@ -234,51 +285,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var failCount = 0
             while (isActive) {
                 val st = _uiState.value
-                // Update phone ExoPlayer position smoothly
+
                 if (st.outputMode == OutputMode.PHONE) {
                     mediaController?.let { mc ->
-                        val rawPos = mc.currentPosition / 1000.0
+                        val pos = currentPhonePositionSec(mc)
                         val dur = if (mc.duration > 0L) mc.duration / 1000.0 else st.phoneTrack?.duration ?: 0.0
-                        val pos = if (phoneActiveQuality == "lossless") rawPos else phoneTranscodeOffsetSec + rawPos
-                        _uiState.update {
-                            it.copy(
-                                phonePlaying = mc.isPlaying,
-                                phonePositionSec = pos,
-                                phoneDurationSec = dur
-                            )
+                        if (abs(st.phoneDurationSec - dur) > 0.25 || st.phonePlaying != mc.isPlaying) {
+                            _uiState.update { it.copy(phonePlaying = mc.isPlaying, phoneDurationSec = dur) }
                         }
-                    }
-                }
+                        updateClock(pos, dur, mc.isPlaying)
 
-                // Poll PC state
-                val remote = api.getState(st.activeBaseUrl, st.config.token)
-                if (remote != null) {
-                    failCount = 0
-                    _uiState.update { it.copy(playerState = remote) }
-                    if (st.outputMode == OutputMode.PC && remote.trackIndex >= 0) {
-                        ensureLyricsLoaded(remote.playlist, remote.trackIndex)
+                        // Mirror exact Phone playback second & lyrics live onto PC desktop
+                        val now = SystemClock.elapsedRealtime()
+                        if (st.phoneTrackIndex >= 0 && now - lastMirrorSyncMs >= 500L) {
+                            sendPhoneMirrorSync(true, st.phonePlaylist, st.phoneTrackIndex, pos, mc.isPlaying)
+                        }
                     }
                 } else {
-                    failCount++
-                    if (failCount >= 3) {
-                        val reResolved = RouteResolver.resolve(_uiState.value.config) { api.ping(it) }
-                        if (reResolved != null) {
-                            failCount = 0
-                            _uiState.update {
-                                it.copy(
-                                    activeRoute = reResolved.route,
-                                    activeBaseUrl = reResolved.baseUrl,
-                                    statusMessage = "Switched to ${reResolved.route.label}"
-                                )
-                            }
-                        } else {
-                            _uiState.update {
-                                it.copy(activeRoute = ActiveRoute.OFFLINE, statusMessage = "Connection lost")
+                    val remote = api.getState(st.activeBaseUrl, st.config.token)
+                    if (remote != null) {
+                        failCount = 0
+                        updateClock(remote.position, remote.duration, remote.isPlaying)
+                        if (!st.playerState.sameDiscreteStateAs(remote)) {
+                            _uiState.update { it.copy(playerState = remote) }
+                        }
+                        if (remote.trackIndex >= 0) {
+                            ensureLyricsLoaded(remote.playlist, remote.trackIndex)
+                        }
+                    } else {
+                        failCount++
+                        if (failCount >= 3) {
+                            val reResolved = RouteResolver.resolve(_uiState.value.config) { api.ping(it) }
+                            if (reResolved != null) {
+                                failCount = 0
+                                _uiState.update {
+                                    it.copy(
+                                        activeRoute = reResolved.route,
+                                        activeBaseUrl = reResolved.baseUrl,
+                                        statusMessage = "Switched to ${reResolved.route.label}"
+                                    )
+                                }
+                            } else {
+                                _uiState.update {
+                                    it.copy(activeRoute = ActiveRoute.OFFLINE, statusMessage = "Connection lost")
+                                }
                             }
                         }
                     }
                 }
-                delay(if (_uiState.value.outputMode == OutputMode.PHONE) 250L else 500L)
+                delay(500L)
             }
         }
     }
@@ -320,10 +375,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (target == st.outputMode) return
 
         if (target == OutputMode.PHONE) {
-            // Handoff PC -> Phone
             val idx = st.playerState.trackIndex
             val pl = st.playerState.playlist
-            val pos = st.playerState.position
+            val pos = _clock.value.currentPosSec(SystemClock.elapsedRealtime())
             _uiState.update { it.copy(outputMode = OutputMode.PHONE) }
             viewModelScope.launch {
                 if (st.activeBaseUrl.isNotBlank() && st.playerState.isPlaying) {
@@ -334,17 +388,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         } else {
-            // Handoff Phone -> PC
-            val pos = st.phonePositionSec
+            val pos = _clock.value.currentPosSec(SystemClock.elapsedRealtime())
             val pl = st.phonePlaylist
             val idx = st.phoneTrackIndex
             mediaController?.pause()
             _uiState.update { it.copy(outputMode = OutputMode.PC, phonePlaying = false) }
             viewModelScope.launch {
-                if (st.activeBaseUrl.isNotBlank() && idx >= 0) {
-                    val body = JSONObject().put("playlist", pl).put("index", idx).put("position", pos)
-                    api.postControl(st.activeBaseUrl, st.config.token, "play", body)?.let { ps ->
-                        _uiState.update { it.copy(playerState = ps) }
+                if (st.activeBaseUrl.isNotBlank()) {
+                    api.postControl(
+                        st.activeBaseUrl,
+                        st.config.token,
+                        "sync_phone",
+                        JSONObject().put("active", false)
+                    )
+                    if (idx >= 0) {
+                        val body = JSONObject().put("playlist", pl).put("index", idx).put("position", pos)
+                        api.postControl(st.activeBaseUrl, st.config.token, "play", body)?.let { ps ->
+                            _uiState.update { it.copy(playerState = ps) }
+                            updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
+                        }
                     }
                 }
             }
@@ -386,11 +448,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 phoneTrack = track,
                 phonePlaylist = playlist,
                 phoneTrackIndex = index,
-                phonePositionSec = startSec,
                 phoneDurationSec = track.duration,
                 phonePlaying = true
             )
         }
+        updateClock(startSec, track.duration, true, force = true)
+        sendPhoneMirrorSync(true, playlist, index, startSec, true)
         ensureLyricsLoaded(playlist, index)
     }
 
@@ -403,6 +466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val body = JSONObject().put("playlist", playlist).put("index", track.index).put("position", 0.0)
                 api.postControl(st.activeBaseUrl, st.config.token, "play", body)?.let { ps ->
                     _uiState.update { it.copy(playerState = ps) }
+                    updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
                     ensureLyricsLoaded(ps.playlist, ps.trackIndex)
                 }
             }
@@ -413,7 +477,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
             val ctrl = mediaController ?: return
-            if (ctrl.isPlaying) ctrl.pause() else ctrl.play()
+            if (ctrl.isPlaying) {
+                ctrl.pause()
+            } else {
+                ctrl.play()
+            }
         } else {
             sendPcControl("toggle")
         }
@@ -437,7 +505,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.outputMode == OutputMode.PHONE) {
             val list = st.tracks
             if (list.isEmpty()) return
-            if (st.phonePositionSec > 5.0) {
+            val pos = _clock.value.currentPosSec(SystemClock.elapsedRealtime())
+            if (pos > 5.0) {
                 seekTo(0.0)
                 return
             }
@@ -454,11 +523,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.outputMode == OutputMode.PHONE) {
             if (phoneActiveQuality == "lossless") {
                 mediaController?.seekTo((positionSec * 1000.0).toLong().coerceAtLeast(0L))
-                _uiState.update { it.copy(phonePositionSec = positionSec) }
+                updateClock(positionSec, st.displayedDurationSec, st.phonePlaying, force = true)
+                sendPhoneMirrorSync(true, st.phonePlaylist, st.phoneTrackIndex, positionSec, st.phonePlaying)
             } else {
                 st.phoneTrack?.let { startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, it, positionSec) }
             }
         } else {
+            updateClock(positionSec, st.displayedDurationSec, st.playerState.isPlaying, force = true)
             sendPcControl("seek", JSONObject().put("position", positionSec))
         }
     }
@@ -500,6 +571,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             api.postControl(st.activeBaseUrl, st.config.token, action, payload)?.let { ps ->
                 _uiState.update { it.copy(playerState = ps) }
+                updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
             }
         }
     }

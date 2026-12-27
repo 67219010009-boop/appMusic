@@ -601,6 +601,15 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
                 wa.append(wo);
             }
             lo["words"] = wa;
+            QJsonArray rwa;
+            for (const auto& w : l.romaji_words) {
+                QJsonObject wo;
+                wo["text"] = QString::fromStdString(w.text);
+                wo["start"] = w.start_sec;
+                wo["end"] = w.end_sec;
+                rwa.append(wo);
+            }
+            lo["romaji_words"] = rwa;
             arr.append(lo);
         }
         root["lines"] = arr;
@@ -829,6 +838,15 @@ void RemoteServer::handleControlRequest(QTcpSocket* sock, const std::string& act
         }
     } else if (action == "mute") {
         if (callbacks_.set_muted) callbacks_.set_muted(obj.value("muted").toBool(false));
+    } else if (action == "sync_phone") {
+        if (callbacks_.sync_phone_playback) {
+            bool active = obj.value("active").toBool(false);
+            std::string pl = obj.value("playlist").toString().toStdString();
+            int idx = obj.value("index").toInt(-1);
+            double pos = std::max(0.0, obj.value("position").toDouble(0.0));
+            bool playing = obj.value("playing").toBool(false);
+            callbacks_.sync_phone_playback(active, pl, idx, pos, playing);
+        }
     } else {
         sendJson(sock, 404, "Not Found", "{\"error\":\"unknown_control\"}");
         return;

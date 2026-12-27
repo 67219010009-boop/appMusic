@@ -1082,6 +1082,11 @@ void testRemoteServerHelpersAndHttpApi() {
     RemoteServer server(&store);
     server.setToken("SecretTok123");
     double volume_cb = 1.0;
+    bool sync_active_cb = false;
+    std::string sync_pl_cb;
+    int sync_idx_cb = -1;
+    double sync_pos_cb = 0.0;
+    bool sync_playing_cb = false;
     RemoteCallbacks cbs;
     cbs.get_snapshot = [&]() {
         RemotePlaybackSnapshot s;
@@ -1093,6 +1098,13 @@ void testRemoteServerHelpersAndHttpApi() {
         return s;
     };
     cbs.set_volume = [&](double v) { volume_cb = v; };
+    cbs.sync_phone_playback = [&](bool active, const std::string& pl, int idx, double pos, bool playing) {
+        sync_active_cb = active;
+        sync_pl_cb = pl;
+        sync_idx_cb = idx;
+        sync_pos_cb = pos;
+        sync_playing_cb = playing;
+    };
     server.setCallbacks(std::move(cbs));
     assert(server.start(0));
     const quint16 port = server.port();
@@ -1133,6 +1145,20 @@ void testRemoteServerHelpersAndHttpApi() {
         "Content-Length: " + QByteArray::number(vol_body.size()) + "\r\n\r\n" + vol_body);
     assert(vol_resp.startsWith("HTTP/1.1 200 OK"));
     assert(std::abs(volume_cb - 0.42) < 1e-3);
+
+    // 5. POST /api/control/sync_phone mirrors phone playback position to desktop
+    const QByteArray sync_body = "{\"active\":true,\"playlist\":\"Default\",\"index\":0,\"position\":12.5,\"playing\":true}";
+    QByteArray sync_resp = sendRawHttp(
+        port,
+        "POST /api/control/sync_phone HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer SecretTok123\r\nContent-Type: application/json\r\n"
+        "Content-Length: " + QByteArray::number(sync_body.size()) + "\r\n\r\n" + sync_body);
+    assert(sync_resp.startsWith("HTTP/1.1 200 OK"));
+    assert(sync_active_cb);
+    assert(sync_pl_cb == "Default");
+    assert(sync_idx_cb == 0);
+    assert(std::abs(sync_pos_cb - 12.5) < 1e-3);
+    assert(sync_playing_cb);
 
     server.stop();
     fs::remove_all(tmp_dir);

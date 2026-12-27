@@ -115,6 +115,20 @@ class MonoFlacApiClient {
                         )
                     }
                 }
+                val rwa = lo.optJSONArray("romaji_words")
+                val romajiWords = mutableListOf<LyricWord>()
+                if (rwa != null) {
+                    for (k in 0 until rwa.length()) {
+                        val wo = rwa.getJSONObject(k)
+                        romajiWords.add(
+                            LyricWord(
+                                text = wo.optString("text"),
+                                startSec = wo.optDouble("start", 0.0),
+                                endSec = wo.optDouble("end", 0.0)
+                            )
+                        )
+                    }
+                }
                 lines.add(
                     LyricLine(
                         timeSec = lo.optDouble("time", 0.0),
@@ -124,7 +138,8 @@ class MonoFlacApiClient {
                         romaji = lo.optString("romaji"),
                         th = lo.optString("th"),
                         en = lo.optString("en"),
-                        words = words
+                        words = words,
+                        romajiWords = romajiWords
                     )
                 )
             }

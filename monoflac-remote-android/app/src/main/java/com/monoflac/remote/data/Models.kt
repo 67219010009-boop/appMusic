@@ -1,5 +1,6 @@
 package com.monoflac.remote.data
 
+import androidx.compose.runtime.Immutable
 import kotlin.math.max
 import kotlin.math.min
 
@@ -41,6 +42,7 @@ enum class StreamQuality(val apiValue: String, val label: String) {
     }
 }
 
+@Immutable
 data class ConnectionConfig(
     val lanUrl: String = "",
     val tailscaleUrl: String = "",
@@ -53,6 +55,7 @@ data class ConnectionConfig(
         get() = lanUrl.isNotBlank() || tailscaleUrl.isNotBlank() || tunnelUrl.isNotBlank()
 }
 
+@Immutable
 data class TrackSummary(
     val index: Int = -1,
     val title: String = "",
@@ -67,6 +70,7 @@ data class TrackSummary(
     val spec: String = ""
 )
 
+@Immutable
 data class PlayerState(
     val state: String = "stopped",
     val playlist: String = "Default",
@@ -84,19 +88,56 @@ data class PlayerState(
 ) {
     val isPlaying: Boolean get() = state == "playing"
     val isPaused: Boolean get() = state == "paused"
+
+    fun sameDiscreteStateAs(other: PlayerState): Boolean =
+        state == other.state &&
+            playlist == other.playlist &&
+            trackIndex == other.trackIndex &&
+            duration == other.duration &&
+            volume == other.volume &&
+            playMode == other.playMode &&
+            shuffle == other.shuffle &&
+            eqEnabled == other.eqEnabled &&
+            eqPreset == other.eqPreset &&
+            pcMuted == other.pcMuted &&
+            outputLabel == other.outputLabel &&
+            track.title == other.track.title &&
+            track.artist == other.track.artist &&
+            track.album == other.track.album &&
+            track.spec == other.track.spec
 }
 
+@Immutable
+data class PlaybackClock(
+    val anchorPosSec: Double = 0.0,
+    val anchorRealtimeMs: Long = 0L,
+    val durationSec: Double = 0.0,
+    val isPlaying: Boolean = false
+) {
+    fun currentPosSec(nowRealtimeMs: Long): Double {
+        val raw = if (isPlaying && anchorRealtimeMs > 0L) {
+            anchorPosSec + max(0L, nowRealtimeMs - anchorRealtimeMs) / 1000.0
+        } else {
+            anchorPosSec
+        }
+        return if (durationSec > 0.0) raw.coerceIn(0.0, durationSec) else max(0.0, raw)
+    }
+}
+
+@Immutable
 data class PlaylistSummary(
     val name: String,
     val count: Int
 )
 
+@Immutable
 data class LyricWord(
     val text: String,
     val startSec: Double,
     val endSec: Double
 )
 
+@Immutable
 data class LyricLine(
     val timeSec: Double,
     val endSec: Double,
@@ -105,9 +146,11 @@ data class LyricLine(
     val romaji: String = "",
     val th: String = "",
     val en: String = "",
-    val words: List<LyricWord> = emptyList()
+    val words: List<LyricWord> = emptyList(),
+    val romajiWords: List<LyricWord> = emptyList()
 )
 
+@Immutable
 data class LyricsPayload(
     val hasWordTiming: Boolean = false,
     val lines: List<LyricLine> = emptyList()
