@@ -283,7 +283,7 @@ fun AppleMusicLyricsView(
                             onClick = { if (line.timeSec >= 0.0) onSeek(line.timeSec) }
                         )
 
-                        if (showGapDots && nextLine != null) {
+                        if (showGapDots) {
                             Spacer(Modifier.height(14.dp))
                             InterludeDots(
                                 progress = ((livePosSec - line.endSec) / gapAfter.coerceAtLeast(0.5)).toFloat(),

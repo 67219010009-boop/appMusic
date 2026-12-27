@@ -1,11 +1,16 @@
 package com.monoflac.remote
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import com.monoflac.remote.data.OutputMode
 import com.monoflac.remote.ui.MainViewModel
 import com.monoflac.remote.ui.MonoFlacRemoteApp
@@ -14,8 +19,18 @@ import com.monoflac.remote.ui.MonoFlacTheme
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notification provider picks up permission dynamically */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         handlePairingIntent(intent)
         setContent {
             MonoFlacTheme {
