@@ -5,6 +5,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QPainter>
+#include <QStyle>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -55,8 +56,8 @@ void QrCodeWidget::paintEvent(QPaintEvent*) {
     }
 }
 
-RemoteDialog::RemoteDialog(RemoteServer* server, QWidget* parent)
-    : QDialog(parent), server_(server) {
+RemoteDialog::RemoteDialog(RemoteServer* server, int initial_port, QWidget* parent)
+    : QDialog(parent), server_(server), initial_port_(std::clamp(initial_port, 1024, 65535)) {
     setWindowTitle(QStringLiteral("MonoFLAC Phone Remote & Streaming"));
     setModal(false);
     setFixedWidth(560);
@@ -72,6 +73,10 @@ RemoteDialog::RemoteDialog(RemoteServer* server, QWidget* parent)
         });
     }
     refreshState();
+}
+
+int RemoteDialog::configuredPort() const {
+    return spin_port_ ? spin_port_->value() : initial_port_;
 }
 
 void RemoteDialog::buildUi() {
@@ -136,7 +141,7 @@ void RemoteDialog::buildUi() {
 
     spin_port_ = new QSpinBox(srv_card);
     spin_port_->setRange(1024, 65535);
-    spin_port_->setValue(server_ && server_->isRunning() ? server_->port() : 8765);
+    spin_port_->setValue(server_ && server_->isRunning() ? server_->port() : initial_port_);
     spin_port_->setFixedWidth(74);
     toggle_row->addWidget(spin_port_);
     srv_layout->addLayout(toggle_row);
@@ -291,6 +296,11 @@ void RemoteDialog::refreshState() {
 
     btn_toggle_server_->setText(running ? QStringLiteral("Stop Server") : QStringLiteral("Start Server"));
     btn_toggle_server_->setProperty("variant", running ? QStringLiteral("danger") : QStringLiteral("primary"));
+    if (QStyle* s = btn_toggle_server_->style()) {
+        s->unpolish(btn_toggle_server_);
+        s->polish(btn_toggle_server_);
+    }
+    btn_toggle_server_->update();
     spin_port_->setEnabled(!running);
     if (running) spin_port_->setValue(port);
 

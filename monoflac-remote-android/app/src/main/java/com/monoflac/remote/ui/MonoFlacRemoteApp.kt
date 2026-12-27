@@ -31,6 +31,7 @@ import coil.compose.AsyncImage
 import com.monoflac.remote.audio.RemoteUiState
 import com.monoflac.remote.data.*
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,7 +89,7 @@ fun MonoFlacRemoteApp(vm: MainViewModel) {
                 1 -> PlaylistsTab(state, vm, onTrackPicked = { selectedTab = 0 })
                 2 -> AppleMusicLyricsView(
                     track = state.displayedTrack,
-                    coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex),
+                    coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex, state.displayedTrack),
                     okHttp = vm.api.okHttp,
                     lyrics = state.lyrics,
                     clockFlow = vm.clock,
@@ -209,7 +210,7 @@ private fun TopHeaderBar(
 @Composable
 private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
     val track = state.displayedTrack
-    val coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex)
+    val coverUrl = vm.coverUrlFor(state.displayedPlaylist, state.displayedTrackIndex, track)
 
     Column(
         modifier = Modifier
@@ -345,19 +346,36 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
         }
 
         if (state.outputMode == OutputMode.PC) {
+            var draggingVol by remember { mutableStateOf<Float?>(null) }
+            var lastVolSendMs by remember { mutableLongStateOf(0L) }
+            val displayedVol = draggingVol ?: state.playerState.volume.toFloat().coerceIn(0f, 1f)
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 IconButton(onClick = { vm.togglePcMute() }) {
                     Icon(
-                        if (state.playerState.pcMuted || state.playerState.volume <= 0.01)
+                        if (state.playerState.pcMuted || displayedVol <= 0.01f)
                             Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = "Mute",
                         tint = MonoColors.TextSecondary
                     )
                 }
                 Slider(
-                    value = state.playerState.volume.toFloat().coerceIn(0f, 1f),
-                    onValueChange = { vm.setPcVolume(it.toDouble()) },
+                    value = displayedVol,
+                    onValueChange = { v ->
+                        draggingVol = v
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastVolSendMs >= 100L) {
+                            lastVolSendMs = now
+                            vm.setPcVolume(v.toDouble())
+                        }
+                    },
+                    onValueChangeFinished = {
+                        draggingVol?.let { v ->
+                            lastVolSendMs = SystemClock.elapsedRealtime()
+                            vm.setPcVolume(v.toDouble())
+                        }
+                        draggingVol = null
+                    },
                     modifier = Modifier.weight(1f),
                     colors = SliderDefaults.colors(
                         thumbColor = MonoColors.TextPrimary,
@@ -366,7 +384,7 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
                     )
                 )
                 Text(
-                    "${(state.playerState.volume * 100).toInt()}%",
+                    "${(displayedVol * 100).toInt()}%",
                     color = MonoColors.TextMuted,
                     fontSize = 12.sp,
                     modifier = Modifier.width(38.dp),
@@ -434,6 +452,10 @@ private fun SeekBarSection(
 
 @Composable
 private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked: () -> Unit) {
+    LaunchedEffect(state.activeBaseUrl) {
+        if (state.activeBaseUrl.isNotBlank()) vm.refreshPlaylists()
+    }
+
     val filtered = remember(state.tracks, state.searchQuery) {
         val q = state.searchQuery.trim().lowercase()
         if (q.isEmpty()) state.tracks
@@ -455,14 +477,23 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
             }
         }
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = { vm.updateSearchQuery(it) },
-            placeholder = { Text("Search tracks...") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            singleLine = true,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
-        )
+        ) {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = { vm.updateSearchQuery(it) },
+                placeholder = { Text("Search tracks...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            IconButton(onClick = { vm.refreshPlaylists() }) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh playlists", tint = MonoColors.TextSecondary)
+            }
+        }
         Spacer(Modifier.height(8.dp))
 
         LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -486,7 +517,7 @@ private fun PlaylistsTab(state: RemoteUiState, vm: MainViewModel, onTrackPicked:
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "%02d".format(track.index + 1),
+                        "%02d".format(Locale.US, track.index + 1),
                         color = if (isCurrent) MonoColors.Accent else MonoColors.TextMuted,
                         fontSize = 12.sp,
                         modifier = Modifier.width(28.dp)

@@ -72,13 +72,14 @@ private:
     void setNowPlayingText(const QString& text, bool is_error = false);
     void refreshNowPlayingElide();
     void saveAllSettings();
+    void scheduleSettingsSave();
     double effectiveDuration() const;
 
     void openNewPlaylistDialog();
     void confirmDeletePlaylist();
     void showAboutDialog();
 
-    bool playTrackAtIndex(int index, const std::string& playlist_name = "", bool sync_shuffle_history = true);
+    bool playTrackAtIndex(int index, const std::string& playlist_name = "", bool sync_shuffle_history = true, bool auto_play = true);
     void insertPathsAtRow(const std::vector<std::string>& paths, int insert_row, bool auto_play);
     void selectAllTracks();
     void copySelectedTracksToClipboard();
@@ -118,6 +119,8 @@ private:
     bool output_is_dac_ = false;
     QString now_playing_full_text_ = QStringLiteral("Ready");
     bool now_playing_is_error_ = false;
+    bool now_playing_icon_playing_ = false;
+    int last_remote_port_ = 8765;
     int current_track_index_ = -1;
     int consecutive_error_skips_ = 0;
     int active_scans_ = 0;
@@ -140,6 +143,7 @@ private:
 
     QTimer* clock_timer_ = nullptr;
     QTimer* copy_feedback_timer_ = nullptr;
+    QTimer* settings_save_timer_ = nullptr;
 
     // Top bar
     QPushButton* btn_prev_ = nullptr;

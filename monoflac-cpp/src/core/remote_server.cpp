@@ -6,15 +6,21 @@
 #include <filesystem>
 #include <regex>
 
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QNetworkInterface>
+#include <QPointer>
 #include <QRandomGenerator>
+#include <QRunnable>
 #include <QTcpSocket>
+#include <QThreadPool>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 
@@ -28,6 +34,16 @@ namespace {
 
 constexpr qint64 kMaxRequestBytes = 256 * 1024;
 constexpr qint64 kStreamChunkBytes = 64 * 1024;
+constexpr int kClientIdleTimeoutMs = 15000;
+constexpr qint64 kAuthWindowMs = 60000;
+constexpr qint64 kAuthBlockMs = 30000;
+constexpr int kMaxAuthFailures = 10;
+
+QString decodedQueryValue(const QUrlQuery& query, const QString& key) {
+    QString raw = query.queryItemValue(key, QUrl::FullyEncoded);
+    raw.replace(QLatin1Char('+'), QStringLiteral("%20"));
+    return QUrl::fromPercentEncoding(raw.toUtf8());
+}
 
 bool constantTimeEquals(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
@@ -131,17 +147,24 @@ bool parseByteRange(const QByteArray& header, qint64 total_size, qint64& out_sta
 
 struct RemoteServer::ClientConn {
     QTcpSocket* sock = nullptr;
+    QTimer* idle_timer = nullptr;
     QByteArray buffer;
     bool handled = false;
 };
 
 RemoteServer::RemoteServer(PlaylistStore* store, QObject* parent)
-    : QObject(parent), store_(store) {
+    : QObject(parent), store_(store), async_state_(std::make_shared<AsyncState>()) {
+    async_state_->target = this;
     connect(&server_, &QTcpServer::newConnection, this, &RemoteServer::onNewConnection);
 }
 
 RemoteServer::~RemoteServer() {
-    stopQuickTunnel();
+    if (async_state_) {
+        async_state_->alive.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(async_state_->invoke_mutex);
+        async_state_->target = nullptr;
+    }
+    stopQuickTunnel(true);
     stop();
 }
 
@@ -241,7 +264,7 @@ bool RemoteServer::startQuickTunnel() {
     return true;
 }
 
-void RemoteServer::stopQuickTunnel() {
+void RemoteServer::stopQuickTunnel(bool synchronous) {
     if (!tunnel_proc_) return;
     QProcess* proc = tunnel_proc_;
     tunnel_proc_ = nullptr;
@@ -249,12 +272,24 @@ void RemoteServer::stopQuickTunnel() {
     proc->disconnect(this);
     if (proc->state() != QProcess::NotRunning) {
         proc->terminate();
-        if (!proc->waitForFinished(1000)) {
-            proc->kill();
-            proc->waitForFinished(500);
+        if (synchronous) {
+            if (!proc->waitForFinished(1000)) {
+                proc->kill();
+                proc->waitForFinished(500);
+            }
+            proc->deleteLater();
+        } else {
+            connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                    proc, [proc](int, QProcess::ExitStatus) { proc->deleteLater(); });
+            QTimer::singleShot(1000, proc, [proc]() {
+                if (proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                }
+            });
         }
+    } else {
+        proc->deleteLater();
     }
-    proc->deleteLater();
     emit tunnelStateChanged(false, QString(), QStringLiteral("Stopped"));
 }
 
@@ -345,7 +380,16 @@ std::string RemoteServer::buildPairingUri(
 
 void RemoteServer::onNewConnection() {
     while (QTcpSocket* sock = server_.nextPendingConnection()) {
-        auto* conn = new ClientConn{sock, {}, false};
+        auto* timer = new QTimer(sock);
+        timer->setSingleShot(true);
+        auto* conn = new ClientConn{sock, timer, {}, false};
+        connect(timer, &QTimer::timeout, sock, [sock, conn]() {
+            if (!conn->handled) {
+                conn->handled = true;
+                sock->abort();
+            }
+        });
+        timer->start(kClientIdleTimeoutMs);
         connect(sock, &QTcpSocket::disconnected, sock, [sock, conn]() {
             delete conn;
             sock->deleteLater();
@@ -355,6 +399,7 @@ void RemoteServer::onNewConnection() {
             conn->buffer.append(conn->sock->readAll());
             if (conn->buffer.size() > kMaxRequestBytes) {
                 conn->handled = true;
+                if (conn->idle_timer) conn->idle_timer->stop();
                 sendJson(conn->sock, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}");
                 return;
             }
@@ -366,15 +411,54 @@ void RemoteServer::onNewConnection() {
             for (int i = 1; i < lines.size(); ++i) {
                 const QByteArray line = lines[i].trimmed();
                 if (line.toLower().startsWith("content-length:")) {
-                    content_length = line.mid(15).trimmed().toInt();
+                    content_length = std::max(0, line.mid(15).trimmed().toInt());
                     break;
                 }
             }
             if (conn->buffer.size() < header_end + 4 + content_length) return;
             conn->handled = true;
+            if (conn->idle_timer) conn->idle_timer->stop();
             handleHttpRequest(conn);
         });
     }
+}
+
+bool RemoteServer::isPeerRateLimited(const std::string& peer_ip, qint64 now_ms) {
+    auto it = auth_failures_.find(peer_ip);
+    if (it == auth_failures_.end()) return false;
+    if (it->second.blocked_until_ms > now_ms) return true;
+    if (it->second.blocked_until_ms > 0 && it->second.blocked_until_ms <= now_ms) {
+        auth_failures_.erase(it);
+    }
+    return false;
+}
+
+void RemoteServer::recordAuthFailure(const std::string& peer_ip, qint64 now_ms) {
+    if (auth_failures_.size() > 256) {
+        for (auto it = auth_failures_.begin(); it != auth_failures_.end();) {
+            const bool expired_window = (now_ms - it->second.window_start_ms > kAuthWindowMs);
+            const bool expired_block = (it->second.blocked_until_ms <= now_ms);
+            if (expired_window && expired_block) {
+                it = auth_failures_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    auto& st = auth_failures_[peer_ip];
+    if (st.window_start_ms == 0 || now_ms - st.window_start_ms > kAuthWindowMs) {
+        st.window_start_ms = now_ms;
+        st.count = 0;
+        st.blocked_until_ms = 0;
+    }
+    st.count += 1;
+    if (st.count >= kMaxAuthFailures) {
+        st.blocked_until_ms = now_ms + kAuthBlockMs;
+    }
+}
+
+void RemoteServer::clearAuthFailure(const std::string& peer_ip) {
+    auth_failures_.erase(peer_ip);
 }
 
 bool RemoteServer::isAuthorized(const QByteArray& auth_header, const QString& query_token) const {
@@ -493,9 +577,19 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
         return;
     }
 
-    if (path.rfind("/api/", 0) == 0 && !isAuthorized(auth_header, query.queryItemValue(QStringLiteral("token")))) {
-        sendJson(sock, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", head_only);
-        return;
+    if (path.rfind("/api/", 0) == 0) {
+        const std::string peer_ip = sock->peerAddress().toString().toStdString();
+        const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
+        if (isPeerRateLimited(peer_ip, now_ms)) {
+            sendJson(sock, 429, "Too Many Requests", "{\"error\":\"too_many_requests\"}", head_only);
+            return;
+        }
+        if (!isAuthorized(auth_header, decodedQueryValue(query, QStringLiteral("token")))) {
+            recordAuthFailure(peer_ip, now_ms);
+            sendJson(sock, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", head_only);
+            return;
+        }
+        clearAuthFailure(peer_ip);
     }
 
     if ((method == "GET" || head_only) && path == "/api/state") {
@@ -521,7 +615,7 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
     }
 
     if ((method == "GET" || head_only) && path == "/api/playlists/tracks") {
-        std::string pl = query.queryItemValue(QStringLiteral("playlist")).toStdString();
+        std::string pl = decodedQueryValue(query, QStringLiteral("playlist")).toStdString();
         if (pl.empty() && store_) pl = store_->activePlaylistName();
         QJsonObject root;
         root["playlist"] = QString::fromStdString(pl);
@@ -548,8 +642,8 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
 
     auto resolveTrack = [&](std::string& out_pl, int& out_idx, TrackInfo& out_track) -> bool {
         if (!store_) return false;
-        out_pl = query.queryItemValue(QStringLiteral("playlist")).toStdString();
-        const QString idx_str = query.queryItemValue(QStringLiteral("index"));
+        out_pl = decodedQueryValue(query, QStringLiteral("playlist")).toStdString();
+        const QString idx_str = decodedQueryValue(query, QStringLiteral("index"));
         if (out_pl.empty() || idx_str.isEmpty()) {
             if (!callbacks_.get_snapshot) return false;
             auto snap = callbacks_.get_snapshot();
@@ -574,46 +668,67 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
             sendJson(sock, 404, "Not Found", "{\"error\":\"track_not_found\"}", head_only);
             return;
         }
+        auto state = async_state_;
+        QPointer<RemoteServer> self(this);
+        QPointer<QTcpSocket> qsock(sock);
+        std::string track_path = track.path;
         std::string emb = track.embedded_lyrics;
-        auto lines_vec = loadLyricsForAudioFile(track.path, emb);
-        if (lines_vec.empty() && emb.empty()) {
-            TrackInfo probed = extractTrackInfo(track.path);
-            lines_vec = loadLyricsForAudioFile(track.path, probed.embedded_lyrics);
-        }
-        QJsonObject root;
-        root["has_word_timing"] = hasWordTiming(lines_vec);
-        QJsonArray arr;
-        for (const auto& l : lines_vec) {
-            QJsonObject lo;
-            lo["time"] = l.time_sec;
-            lo["end"] = l.end_sec;
-            lo["voice"] = QString::fromStdString(l.voice);
-            lo["text"] = QString::fromStdString(l.text);
-            lo["romaji"] = QString::fromStdString(l.romaji);
-            lo["th"] = QString::fromStdString(l.translation_th);
-            lo["en"] = QString::fromStdString(l.translation_en);
-            QJsonArray wa;
-            for (const auto& w : l.words) {
-                QJsonObject wo;
-                wo["text"] = QString::fromStdString(w.text);
-                wo["start"] = w.start_sec;
-                wo["end"] = w.end_sec;
-                wa.append(wo);
-            }
-            lo["words"] = wa;
-            QJsonArray rwa;
-            for (const auto& w : l.romaji_words) {
-                QJsonObject wo;
-                wo["text"] = QString::fromStdString(w.text);
-                wo["start"] = w.start_sec;
-                wo["end"] = w.end_sec;
-                rwa.append(wo);
-            }
-            lo["romaji_words"] = rwa;
-            arr.append(lo);
-        }
-        root["lines"] = arr;
-        sendJson(sock, 200, "OK", QJsonDocument(root).toJson(QJsonDocument::Compact), head_only);
+        QThreadPool::globalInstance()->start(QRunnable::create(
+            [state, self, qsock, head_only,
+             track_path = std::move(track_path),
+             emb = std::move(emb)]() mutable {
+                if (!state->alive.load(std::memory_order_acquire)) return;
+                auto lines_vec = loadLyricsForAudioFile(track_path, emb);
+                if (lines_vec.empty() && emb.empty()) {
+                    TrackInfo probed = extractTrackInfo(track_path);
+                    lines_vec = loadLyricsForAudioFile(track_path, probed.embedded_lyrics);
+                }
+                if (!state->alive.load(std::memory_order_acquire)) return;
+                QJsonObject root;
+                root["has_word_timing"] = hasWordTiming(lines_vec);
+                QJsonArray arr;
+                for (const auto& l : lines_vec) {
+                    QJsonObject lo;
+                    lo["time"] = l.time_sec;
+                    lo["end"] = l.end_sec;
+                    lo["voice"] = QString::fromStdString(l.voice);
+                    lo["text"] = QString::fromStdString(l.text);
+                    lo["romaji"] = QString::fromStdString(l.romaji);
+                    lo["th"] = QString::fromStdString(l.translation_th);
+                    lo["en"] = QString::fromStdString(l.translation_en);
+                    QJsonArray wa;
+                    for (const auto& w : l.words) {
+                        QJsonObject wo;
+                        wo["text"] = QString::fromStdString(w.text);
+                        wo["start"] = w.start_sec;
+                        wo["end"] = w.end_sec;
+                        wa.append(wo);
+                    }
+                    lo["words"] = wa;
+                    QJsonArray rwa;
+                    for (const auto& w : l.romaji_words) {
+                        QJsonObject wo;
+                        wo["text"] = QString::fromStdString(w.text);
+                        wo["start"] = w.start_sec;
+                        wo["end"] = w.end_sec;
+                        rwa.append(wo);
+                    }
+                    lo["romaji_words"] = rwa;
+                    arr.append(lo);
+                }
+                root["lines"] = arr;
+                QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Compact);
+
+                std::lock_guard<std::mutex> lock(state->invoke_mutex);
+                if (!state->target) return;
+                QMetaObject::invokeMethod(
+                    state->target,
+                    [self, qsock, head_only, payload = std::move(payload)]() {
+                        if (!self || !qsock) return;
+                        self->sendJson(qsock.data(), 200, "OK", payload, head_only);
+                    },
+                    Qt::QueuedConnection);
+            }));
         return;
     }
 
@@ -625,13 +740,35 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
             sendJson(sock, 404, "Not Found", "{\"error\":\"track_not_found\"}", head_only);
             return;
         }
-        auto bytes = extractCoverArtBytes(track.path);
-        if (bytes.empty()) {
-            sendJson(sock, 404, "Not Found", "{\"error\":\"cover_not_found\"}", head_only);
-            return;
-        }
-        QByteArray data(reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()));
-        sendBytes(sock, 200, "OK", guessImageMime(bytes), data, "Cache-Control: max-age=3600\r\n", head_only);
+        auto state = async_state_;
+        QPointer<RemoteServer> self(this);
+        QPointer<QTcpSocket> qsock(sock);
+        std::string track_path = track.path;
+        QThreadPool::globalInstance()->start(QRunnable::create(
+            [state, self, qsock, head_only, track_path = std::move(track_path)]() mutable {
+                if (!state->alive.load(std::memory_order_acquire)) return;
+                auto bytes = extractCoverArtBytes(track_path);
+                if (!state->alive.load(std::memory_order_acquire)) return;
+                QByteArray mime;
+                QByteArray data;
+                if (!bytes.empty()) {
+                    mime = guessImageMime(bytes);
+                    data = QByteArray(reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()));
+                }
+                std::lock_guard<std::mutex> lock(state->invoke_mutex);
+                if (!state->target) return;
+                QMetaObject::invokeMethod(
+                    state->target,
+                    [self, qsock, head_only, mime = std::move(mime), data = std::move(data)]() {
+                        if (!self || !qsock) return;
+                        if (data.isEmpty()) {
+                            self->sendJson(qsock.data(), 404, "Not Found", "{\"error\":\"cover_not_found\"}", head_only);
+                        } else {
+                            self->sendBytes(qsock.data(), 200, "OK", mime, data, "Cache-Control: max-age=3600\r\n", head_only);
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }));
         return;
     }
 
@@ -643,9 +780,9 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
             sendJson(sock, 404, "Not Found", "{\"error\":\"track_not_found\"}", head_only);
             return;
         }
-        std::string quality = query.queryItemValue(QStringLiteral("quality")).toLower().toStdString();
+        std::string quality = decodedQueryValue(query, QStringLiteral("quality")).toLower().toStdString();
         if (quality.empty()) quality = "lossless";
-        double start_sec = std::max(0.0, query.queryItemValue(QStringLiteral("start")).toDouble());
+        double start_sec = std::max(0.0, decodedQueryValue(query, QStringLiteral("start")).toDouble());
         handleStreamRequest(sock, pl, idx, quality, start_sec, range_header, head_only);
         return;
     }
@@ -659,78 +796,10 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
     sendJson(sock, 404, "Not Found", "{\"error\":\"not_found\"}", head_only);
 }
 
-void RemoteServer::handleStreamRequest(
-    QTcpSocket* sock, const std::string& playlist, int index,
-    const std::string& quality, double start_sec,
+void RemoteServer::startDirectFileStream(
+    QTcpSocket* sock, const std::string& file_path,
     const QByteArray& range_header, bool head_only) {
-    if (!store_) {
-        sendJson(sock, 404, "Not Found", "{\"error\":\"store_missing\"}", head_only);
-        return;
-    }
-    const auto& tracks = store_->tracks(playlist);
-    if (index < 0 || index >= static_cast<int>(tracks.size())) {
-        sendJson(sock, 404, "Not Found", "{\"error\":\"track_not_found\"}", head_only);
-        return;
-    }
-    const std::string file_path = tracks[static_cast<size_t>(index)].path;
     const QString qpath = QString::fromStdString(file_path);
-
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(utf8Path(file_path), ec)) {
-        sendJson(sock, 404, "Not Found", "{\"error\":\"file_missing\"}", head_only);
-        return;
-    }
-
-    // Optional FFmpeg Opus live transcoding for mobile / Tailscale / Tunnel
-    if ((quality == "high" || quality == "mobile") && !head_only) {
-        const QString bitrate = (quality == "high") ? QStringLiteral("192k") : QStringLiteral("128k");
-        auto* proc = new QProcess(sock);
-        QStringList args = {
-            QStringLiteral("-nostdin"),
-            QStringLiteral("-v"), QStringLiteral("error"),
-        };
-        if (start_sec > 0.1) {
-            args << QStringLiteral("-ss") << QString::number(start_sec, 'f', 2);
-        }
-        args << QStringLiteral("-i") << qpath
-             << QStringLiteral("-vn")
-             << QStringLiteral("-c:a") << QStringLiteral("libopus")
-             << QStringLiteral("-b:a") << bitrate
-             << QStringLiteral("-f") << QStringLiteral("ogg")
-             << QStringLiteral("pipe:1");
-
-        proc->start(QStringLiteral("ffmpeg"), args);
-        if (proc->waitForStarted(1500)) {
-            QByteArray hdr;
-            hdr += "HTTP/1.1 200 OK\r\n";
-            hdr += "Content-Type: audio/ogg\r\n";
-            hdr += makeCorsHeaders();
-            hdr += "Cache-Control: no-store\r\n";
-            hdr += "Connection: close\r\n\r\n";
-            sock->write(hdr);
-
-            connect(proc, &QProcess::readyReadStandardOutput, sock, [sock, proc]() {
-                if (sock->state() == QAbstractSocket::ConnectedState) {
-                    const QByteArray chunk = proc->readAllStandardOutput();
-                    if (!chunk.isEmpty()) sock->write(chunk);
-                }
-            });
-            connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-                    sock, [sock](int, QProcess::ExitStatus) {
-                sock->disconnectFromHost();
-            });
-            connect(sock, &QTcpSocket::disconnected, proc, [proc]() {
-                if (proc->state() != QProcess::NotRunning) {
-                    proc->kill();
-                    proc->waitForFinished(300);
-                }
-            });
-            return;
-        }
-        proc->deleteLater();
-        // Fall through gracefully to lossless direct file stream
-    }
-
     auto* file = new QFile(qpath, sock);
     if (!file->open(QIODevice::ReadOnly)) {
         file->deleteLater();
@@ -794,6 +863,119 @@ void RemoteServer::handleStreamRequest(
     pump();
 }
 
+void RemoteServer::handleStreamRequest(
+    QTcpSocket* sock, const std::string& playlist, int index,
+    const std::string& quality, double start_sec,
+    const QByteArray& range_header, bool head_only) {
+    if (!store_) {
+        sendJson(sock, 404, "Not Found", "{\"error\":\"store_missing\"}", head_only);
+        return;
+    }
+    const auto& tracks = store_->tracks(playlist);
+    if (index < 0 || index >= static_cast<int>(tracks.size())) {
+        sendJson(sock, 404, "Not Found", "{\"error\":\"track_not_found\"}", head_only);
+        return;
+    }
+    const std::string file_path = tracks[static_cast<size_t>(index)].path;
+    const QString qpath = QString::fromStdString(file_path);
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(utf8Path(file_path), ec)) {
+        sendJson(sock, 404, "Not Found", "{\"error\":\"file_missing\"}", head_only);
+        return;
+    }
+
+    // Optional FFmpeg Opus live transcoding for mobile / Tailscale / Tunnel (non-blocking)
+    if ((quality == "high" || quality == "mobile") && !head_only) {
+        const QString bitrate = (quality == "high") ? QStringLiteral("192k") : QStringLiteral("128k");
+        auto* proc = new QProcess(this);
+        QStringList args = {
+            QStringLiteral("-nostdin"),
+            QStringLiteral("-v"), QStringLiteral("error"),
+        };
+        if (start_sec > 0.1) {
+            args << QStringLiteral("-ss") << QString::number(start_sec, 'f', 2);
+        }
+        args << QStringLiteral("-i") << qpath
+             << QStringLiteral("-vn")
+             << QStringLiteral("-c:a") << QStringLiteral("libopus")
+             << QStringLiteral("-b:a") << bitrate
+             << QStringLiteral("-f") << QStringLiteral("ogg")
+             << QStringLiteral("pipe:1");
+
+        auto started = std::make_shared<bool>(false);
+        auto proc_finished = std::make_shared<bool>(false);
+        QPointer<QTcpSocket> qsock(sock);
+        QPointer<QProcess> qproc(proc);
+
+        auto pumpProc = [qsock, qproc, proc_finished]() {
+            if (!qsock || qsock->state() != QAbstractSocket::ConnectedState) return;
+            while (qproc && qproc->bytesAvailable() > 0 &&
+                   qsock->bytesToWrite() < kStreamChunkBytes * 4) {
+                const QByteArray chunk = qproc->read(kStreamChunkBytes);
+                if (chunk.isEmpty()) break;
+                qsock->write(chunk);
+            }
+            const bool no_more_bytes = (!qproc || qproc->bytesAvailable() == 0);
+            if (*proc_finished && no_more_bytes &&
+                qsock->state() == QAbstractSocket::ConnectedState) {
+                qsock->disconnectFromHost();
+            }
+        };
+
+        connect(proc, &QProcess::started, this, [qsock, qproc, started, pumpProc]() {
+            *started = true;
+            if (!qsock || qsock->state() != QAbstractSocket::ConnectedState) {
+                if (qproc) qproc->kill();
+                return;
+            }
+            QByteArray hdr;
+            hdr += "HTTP/1.1 200 OK\r\n";
+            hdr += "Content-Type: audio/ogg\r\n";
+            hdr += makeCorsHeaders();
+            hdr += "Cache-Control: no-store\r\n";
+            hdr += "Connection: close\r\n\r\n";
+            qsock->write(hdr);
+            pumpProc();
+        });
+        connect(proc, &QProcess::readyReadStandardOutput, this, [started, pumpProc]() {
+            if (*started) pumpProc();
+        });
+        connect(sock, &QTcpSocket::bytesWritten, this, [started, pumpProc](qint64) {
+            if (*started) pumpProc();
+        });
+        connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, [qsock, qproc, started, proc_finished, pumpProc](int, QProcess::ExitStatus) {
+            *proc_finished = true;
+            if (*started) {
+                pumpProc();
+            }
+            if (qproc) qproc->deleteLater();
+        });
+        connect(proc, &QProcess::errorOccurred, this,
+                [this, qsock, qproc, started, file_path, range_header, head_only](QProcess::ProcessError) {
+            if (*started) return;
+            if (qproc) {
+                qproc->disconnect(this);
+                qproc->deleteLater();
+            }
+            if (qsock && qsock->state() == QAbstractSocket::ConnectedState) {
+                startDirectFileStream(qsock.data(), file_path, range_header, head_only);
+            }
+        });
+        connect(sock, &QTcpSocket::disconnected, this, [qproc]() {
+            if (qproc && qproc->state() != QProcess::NotRunning) {
+                qproc->kill();
+            }
+        });
+
+        proc->start(QStringLiteral("ffmpeg"), args);
+        return;
+    }
+
+    startDirectFileStream(sock, file_path, range_header, head_only);
+}
+
 void RemoteServer::handleControlRequest(QTcpSocket* sock, const std::string& action, const QByteArray& body) {
     QJsonObject obj;
     if (!body.trimmed().isEmpty()) {
@@ -806,7 +988,8 @@ void RemoteServer::handleControlRequest(QTcpSocket* sock, const std::string& act
             std::string pl = obj.value("playlist").toString().toStdString();
             int idx = obj.value("index").toInt(-1);
             double pos = std::max(0.0, obj.value("position").toDouble(0.0));
-            callbacks_.play_track(pl, idx, pos);
+            bool auto_play = obj.value("auto_play").toBool(true);
+            callbacks_.play_track(pl, idx, pos, auto_play);
         } else if (callbacks_.play) {
             callbacks_.play();
         }

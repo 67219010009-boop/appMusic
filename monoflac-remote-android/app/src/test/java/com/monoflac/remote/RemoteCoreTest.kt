@@ -1,9 +1,12 @@
 package com.monoflac.remote
 
 import com.monoflac.remote.data.*
+import com.monoflac.remote.ui.extractTightYPlane
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.util.Locale
 
 class RemoteCoreTest {
 
@@ -101,5 +104,56 @@ class RemoteCoreTest {
         val c = a.copy(state = "paused")
         assertTrue(a.sameDiscreteStateAs(b))
         assertFalse(a.sameDiscreteStateAs(c))
+    }
+
+    @Test
+    fun urlEncodingUsesPercent20AndLocaleUsForStartSec() {
+        val api = MonoFlacApiClient()
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            val pl = "Late Night Jazz & 100% + Mix"
+            val coverUrl = api.buildCoverUrl("http://192.168.1.2:8765", "tok 1", pl, 3, "ab12")
+            assertTrue(coverUrl.contains("playlist=Late%20Night%20Jazz%20%26%20100%25%20%2B%20Mix"))
+            assertFalse(coverUrl.contains("+"))
+            assertTrue(coverUrl.contains("&v=ab12"))
+
+            val streamUrl = api.buildStreamUrl("http://192.168.1.2:8765", "tok", pl, 0, "mobile", 12.5)
+            assertTrue(streamUrl.contains("playlist=Late%20Night%20Jazz%20%26%20100%25%20%2B%20Mix"))
+            assertTrue(streamUrl.contains("&start=12.50"))
+            assertFalse(streamUrl.contains("12,50"))
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun extractTightYPlaneHandlesRowAndPixelStride() {
+        // 3x2 image with rowStride=5 (2 padding bytes per row), pixelStride=1
+        val raw1 = byteArrayOf(
+            1, 2, 3, 99, 99,
+            4, 5, 6, 88, 88
+        )
+        val out1 = extractTightYPlane(ByteBuffer.wrap(raw1), width = 3, height = 2, rowStride = 5, pixelStride = 1)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6), out1)
+
+        // 3x2 image with pixelStride=2 and rowStride=7
+        val raw2 = byteArrayOf(
+            10, 0, 20, 0, 30, 0, 77,
+            40, 0, 50, 0, 60, 0, 66
+        )
+        val out2 = extractTightYPlane(ByteBuffer.wrap(raw2), width = 3, height = 2, rowStride = 7, pixelStride = 2)
+        assertArrayEquals(byteArrayOf(10, 20, 30, 40, 50, 60), out2)
+    }
+
+    @Test
+    fun trackCacheTagChangesWithTrackIdentity() {
+        val t1 = TrackSummary(index = 0, title = "Song A", artist = "Artist 1", duration = 180.0)
+        val t2 = TrackSummary(index = 0, title = "Song B", artist = "Artist 1", duration = 180.0)
+        val t3 = TrackSummary(index = 0, title = "Song A", artist = "Artist 2", duration = 180.0)
+        val t4 = TrackSummary(index = 0, title = "Song A", artist = "Artist 1", duration = 200.0)
+        assertNotEquals(t1.cacheTag, t2.cacheTag)
+        assertNotEquals(t1.cacheTag, t3.cacheTag)
+        assertNotEquals(t1.cacheTag, t4.cacheTag)
     }
 }

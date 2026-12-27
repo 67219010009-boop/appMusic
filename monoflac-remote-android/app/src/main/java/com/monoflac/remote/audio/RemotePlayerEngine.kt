@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.monoflac.remote.data.*
@@ -92,16 +93,37 @@ class RemotePlayerEngine private constructor(context: Context) {
 
     private var exoPlayer: ExoPlayer? = null
     private var pollJob: Job? = null
+    private var volumeJob: Job? = null
     private var lastLoadedLyricsKey: String = ""
+    private var lastLyricsFailMs: Long = 0L
     private var phoneTranscodeOffsetSec: Double = 0.0
     private var phoneActiveQuality: String = "lossless"
+    private var phoneQueuePlaylist: String = ""
+    private var phoneQueueTracks: List<TrackSummary> = emptyList()
     private var lastMirrorSyncMs: Long = 0L
+    private var consecutiveStreamErrors: Int = 0
+    private var lastStreamErrorMs: Long = 0L
 
     private val artworkCache = object : LinkedHashMap<String, ByteArray>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
             size > 8
     }
     private val inFlightArtwork = mutableSetOf<String>()
+
+    private fun effectivePhoneDurationSec(ctrl: ExoPlayer, st: RemoteUiState): Double {
+        if (phoneActiveQuality != "lossless") {
+            return st.phoneTrack?.duration?.takeIf { it > 0.0 } ?: st.phoneDurationSec
+        }
+        return if (ctrl.duration > 0L) ctrl.duration / 1000.0
+        else st.phoneTrack?.duration?.takeIf { it > 0.0 } ?: st.phoneDurationSec
+    }
+
+    private fun currentPhoneQueue(st: RemoteUiState): List<TrackSummary> {
+        if (phoneQueueTracks.isNotEmpty() && phoneQueuePlaylist == st.phonePlaylist) {
+            return phoneQueueTracks
+        }
+        return if (st.selectedPlaylist == st.phonePlaylist) st.tracks else emptyList()
+    }
 
     private val exoListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -113,7 +135,7 @@ class RemotePlayerEngine private constructor(context: Context) {
                 val ctrl = exoPlayer
                 if (ctrl != null) {
                     val pos = currentPhonePositionSec(ctrl)
-                    val dur = if (ctrl.duration > 0L) ctrl.duration / 1000.0 else st.phoneDurationSec
+                    val dur = effectivePhoneDurationSec(ctrl, st)
                     updateClock(pos, dur, isPlaying, force = true)
                     sendPhoneMirrorSync(true, st.phonePlaylist, st.phoneTrackIndex, pos, isPlaying)
                 }
@@ -123,15 +145,73 @@ class RemotePlayerEngine private constructor(context: Context) {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY && _uiState.value.outputMode == OutputMode.PHONE) {
+                consecutiveStreamErrors = 0
                 val ctrl = exoPlayer ?: return
-                val dur = if (ctrl.duration > 0L) ctrl.duration / 1000.0 else _uiState.value.phoneDurationSec
-                if (dur > 0.0 && abs(dur - _uiState.value.phoneDurationSec) > 0.25) {
+                val st = _uiState.value
+                val dur = effectivePhoneDurationSec(ctrl, st)
+                if (dur > 0.0 && abs(dur - st.phoneDurationSec) > 0.25) {
                     _uiState.update { it.copy(phoneDurationSec = dur) }
                     updateClock(currentPhonePositionSec(ctrl), dur, ctrl.isPlaying, force = true)
                     notifySessionChanged()
                 }
             } else if (playbackState == Player.STATE_ENDED && _uiState.value.outputMode == OutputMode.PHONE) {
                 handlePhoneTrackEnded()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val st = _uiState.value
+            if (st.outputMode != OutputMode.PHONE) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastStreamErrorMs > 10_000L) {
+                consecutiveStreamErrors = 0
+            }
+            lastStreamErrorMs = now
+            val resumePos = currentPosSec()
+            val wasPlaying = st.phonePlaying
+            val track = st.phoneTrack
+            val pl = st.phonePlaylist
+            val idx = st.phoneTrackIndex
+
+            if (consecutiveStreamErrors >= 2 || track == null || idx < 0) {
+                _uiState.update {
+                    it.copy(
+                        phonePlaying = false,
+                        activeRoute = ActiveRoute.OFFLINE,
+                        statusMessage = "Stream error: ${error.errorCodeName}"
+                    )
+                }
+                updateClock(resumePos, st.phoneDurationSec, false, force = true)
+                notifySessionChanged()
+                return
+            }
+
+            consecutiveStreamErrors++
+            scope.launch {
+                val resolved = RouteResolver.resolve(_uiState.value.config) { api.ping(it) }
+                if (resolved != null) {
+                    val cur = _uiState.value
+                    _uiState.update {
+                        it.copy(
+                            activeRoute = resolved.route,
+                            activeBaseUrl = resolved.baseUrl,
+                            statusMessage = "Reconnected via ${resolved.route.label}"
+                        )
+                    }
+                    if (cur.outputMode == OutputMode.PHONE && cur.phoneTrackIndex == idx && cur.phonePlaylist == pl) {
+                        startPhoneStream(pl, idx, track, resumePos, autoPlay = wasPlaying, isRetry = true)
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            phonePlaying = false,
+                            activeRoute = ActiveRoute.OFFLINE,
+                            statusMessage = "Connection lost — stream paused"
+                        )
+                    }
+                    updateClock(resumePos, st.phoneDurationSec, false, force = true)
+                    notifySessionChanged()
+                }
             }
         }
     }
@@ -169,13 +249,13 @@ class RemotePlayerEngine private constructor(context: Context) {
 
     fun currentPosSec(): Double = _clock.value.currentPosSec(SystemClock.elapsedRealtime())
 
-    fun getCachedArtworkBytes(playlist: String, index: Int): ByteArray? {
-        val url = coverUrlFor(playlist, index) ?: return null
+    fun getCachedArtworkBytes(playlist: String, index: Int, track: TrackSummary? = null): ByteArray? {
+        val url = coverUrlFor(playlist, index, track) ?: return null
         return synchronized(artworkCache) { artworkCache[url] }
     }
 
-    private fun ensureArtworkCached(playlist: String, index: Int) {
-        val url = coverUrlFor(playlist, index) ?: return
+    private fun ensureArtworkCached(playlist: String, index: Int, track: TrackSummary? = null) {
+        val url = coverUrlFor(playlist, index, track) ?: return
         synchronized(artworkCache) {
             if (artworkCache.containsKey(url) || !inFlightArtwork.add(url)) return
         }
@@ -239,6 +319,25 @@ class RemotePlayerEngine private constructor(context: Context) {
         return if (phoneActiveQuality == "lossless") rawPos else phoneTranscodeOffsetSec + rawPos
     }
 
+    private suspend fun sendPhoneMirrorSyncBlocking(
+        active: Boolean,
+        playlist: String,
+        index: Int,
+        posSec: Double,
+        playing: Boolean
+    ): Boolean {
+        val st = _uiState.value
+        if (st.activeBaseUrl.isBlank()) return false
+        lastMirrorSyncMs = SystemClock.elapsedRealtime()
+        val body = JSONObject()
+            .put("active", active)
+            .put("playlist", playlist)
+            .put("index", index)
+            .put("position", posSec.coerceAtLeast(0.0))
+            .put("playing", playing)
+        return api.postControl(st.activeBaseUrl, st.config.token, "sync_phone", body) != null
+    }
+
     private fun sendPhoneMirrorSync(active: Boolean, playlist: String, index: Int, posSec: Double, playing: Boolean) {
         val st = _uiState.value
         if (st.activeBaseUrl.isBlank()) return
@@ -256,19 +355,21 @@ class RemotePlayerEngine private constructor(context: Context) {
 
     private fun handlePhoneTrackEnded() {
         val st = _uiState.value
-        val list = st.tracks
-        if (list.isEmpty()) return
         val mode = st.playerState.playMode
+        if (mode == 2 && st.phoneTrack != null) {
+            startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, st.phoneTrack, 0.0, autoPlay = true)
+            return
+        }
+        val list = currentPhoneQueue(st)
+        if (list.isEmpty()) return
+        val pl = st.phonePlaylist
         when {
-            mode == 2 && st.phoneTrack != null -> {
-                startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, st.phoneTrack, 0.0)
-            }
             st.playerState.shuffle && list.size > 1 -> {
                 val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
                 var nextPos = Random.nextInt(list.size - 1)
                 if (curPos >= 0 && nextPos >= curPos) nextPos++
                 val next = list[nextPos]
-                startPhoneStream(st.selectedPlaylist, next.index, next, 0.0)
+                startPhoneStream(pl, next.index, next, 0.0, autoPlay = true)
             }
             else -> {
                 val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
@@ -276,14 +377,14 @@ class RemotePlayerEngine private constructor(context: Context) {
                 if (nextPos >= list.size) {
                     if (mode == 1) {
                         val first = list[0]
-                        startPhoneStream(st.selectedPlaylist, first.index, first, 0.0)
+                        startPhoneStream(pl, first.index, first, 0.0, autoPlay = true)
                     } else {
                         exoPlayer?.pause()
                         updateClock(0.0, st.phoneDurationSec, false, force = true)
                     }
                 } else {
                     val next = list[nextPos]
-                    startPhoneStream(st.selectedPlaylist, next.index, next, 0.0)
+                    startPhoneStream(pl, next.index, next, 0.0, autoPlay = true)
                 }
             }
         }
@@ -311,9 +412,15 @@ class RemotePlayerEngine private constructor(context: Context) {
     }
 
     fun updateStreamQuality(quality: StreamQuality) {
-        val updated = _uiState.value.config.copy(streamQuality = quality)
+        val st = _uiState.value
+        val updated = st.config.copy(streamQuality = quality)
         settings.saveConfig(updated)
         _uiState.update { it.copy(config = updated) }
+        val newEff = quality.resolveForRoute(st.activeRoute)
+        val track = st.phoneTrack
+        if (st.outputMode == OutputMode.PHONE && track != null && st.phoneTrackIndex >= 0 && newEff != phoneActiveQuality) {
+            startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, track, currentPosSec(), autoPlay = st.phonePlaying)
+        }
     }
 
     fun setConnectionSheetVisible(visible: Boolean) {
@@ -401,9 +508,10 @@ class RemotePlayerEngine private constructor(context: Context) {
                 val st = _uiState.value
 
                 if (st.outputMode == OutputMode.PHONE) {
-                    exoPlayer?.let { mc ->
+                    val mc = exoPlayer
+                    if (mc != null) {
                         val pos = currentPhonePositionSec(mc)
-                        val dur = if (mc.duration > 0L) mc.duration / 1000.0 else st.phoneTrack?.duration ?: 0.0
+                        val dur = effectivePhoneDurationSec(mc, st)
                         if (abs(st.phoneDurationSec - dur) > 0.25 || st.phonePlaying != mc.isPlaying) {
                             _uiState.update { it.copy(phonePlaying = mc.isPlaying, phoneDurationSec = dur) }
                             notifySessionChanged()
@@ -412,7 +520,44 @@ class RemotePlayerEngine private constructor(context: Context) {
 
                         val now = SystemClock.elapsedRealtime()
                         if (st.phoneTrackIndex >= 0 && now - lastMirrorSyncMs >= 500L) {
-                            sendPhoneMirrorSync(true, st.phonePlaylist, st.phoneTrackIndex, pos, mc.isPlaying)
+                            val ok = sendPhoneMirrorSyncBlocking(true, st.phonePlaylist, st.phoneTrackIndex, pos, mc.isPlaying)
+                            if (ok) {
+                                failCount = 0
+                            } else {
+                                failCount++
+                            }
+                        } else if (st.phoneTrackIndex < 0) {
+                            val ok = api.ping(st.activeBaseUrl)
+                            if (ok) failCount = 0 else failCount++
+                        }
+                    }
+                    if (failCount >= 3) {
+                        val prevBase = st.activeBaseUrl
+                        val reResolved = RouteResolver.resolve(_uiState.value.config) { api.ping(it) }
+                        if (reResolved != null) {
+                            failCount = 0
+                            _uiState.update {
+                                it.copy(
+                                    activeRoute = reResolved.route,
+                                    activeBaseUrl = reResolved.baseUrl,
+                                    statusMessage = "Switched to ${reResolved.route.label}"
+                                )
+                            }
+                            if (reResolved.baseUrl != prevBase && st.phoneTrack != null && st.phoneTrackIndex >= 0) {
+                                startPhoneStream(
+                                    st.phonePlaylist,
+                                    st.phoneTrackIndex,
+                                    st.phoneTrack,
+                                    currentPosSec(),
+                                    autoPlay = st.phonePlaying,
+                                    isRetry = true
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(activeRoute = ActiveRoute.OFFLINE, statusMessage = "Connection lost")
+                            }
+                            notifySessionChanged()
                         }
                     }
                 } else {
@@ -426,8 +571,8 @@ class RemotePlayerEngine private constructor(context: Context) {
                         }
                         updateClock(remote.position, remote.duration, remote.isPlaying, force = changed)
                         if (remote.trackIndex >= 0) {
-                            ensureArtworkCached(remote.playlist, remote.trackIndex)
-                            ensureLyricsLoaded(remote.playlist, remote.trackIndex)
+                            ensureArtworkCached(remote.playlist, remote.trackIndex, remote.track)
+                            ensureLyricsLoaded(remote.playlist, remote.trackIndex, remote.track)
                         }
                     } else {
                         failCount++
@@ -456,11 +601,27 @@ class RemotePlayerEngine private constructor(context: Context) {
         }
     }
 
+    fun refreshPlaylists() {
+        val st = _uiState.value
+        if (st.activeBaseUrl.isBlank()) return
+        scope.launch {
+            loadPlaylistsAndTracks(st.activeBaseUrl, st.config.token)
+            if (phoneQueuePlaylist.isNotBlank() && phoneQueuePlaylist != _uiState.value.selectedPlaylist) {
+                api.getTracks(st.activeBaseUrl, st.config.token, phoneQueuePlaylist)?.let { qTracks ->
+                    phoneQueueTracks = qTracks
+                }
+            }
+        }
+    }
+
     private suspend fun loadPlaylistsAndTracks(baseUrl: String, token: String) {
         val plRes = api.getPlaylists(baseUrl, token) ?: return
         val (active, list) = plRes
         val chosen = _uiState.value.selectedPlaylist.takeIf { name -> list.any { it.name == name } } ?: active
         val tracks = api.getTracks(baseUrl, token, chosen).orEmpty()
+        if (chosen == phoneQueuePlaylist) {
+            phoneQueueTracks = tracks
+        }
         _uiState.update { it.copy(playlists = list, selectedPlaylist = chosen, tracks = tracks) }
     }
 
@@ -470,20 +631,39 @@ class RemotePlayerEngine private constructor(context: Context) {
         _uiState.update { it.copy(selectedPlaylist = name) }
         scope.launch {
             val tracks = api.getTracks(st.activeBaseUrl, st.config.token, name).orEmpty()
-            _uiState.update { it.copy(tracks = tracks) }
+            if (name == phoneQueuePlaylist) {
+                phoneQueueTracks = tracks
+            }
+            if (_uiState.value.selectedPlaylist == name) {
+                _uiState.update { it.copy(tracks = tracks) }
+            }
         }
     }
 
-    private fun ensureLyricsLoaded(playlist: String, index: Int) {
-        val key = "$playlist::$index"
+    private fun ensureLyricsLoaded(playlist: String, index: Int, track: TrackSummary? = null) {
+        val tag = track?.cacheTag ?: ""
+        val key = "$playlist::$index::$tag"
         if (key == lastLoadedLyricsKey) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastLoadedLyricsKey.isEmpty() && now - lastLyricsFailMs < 3_000L && _uiState.value.lyrics.lines.isEmpty()) {
+            // Brief cooldown after a failed fetch
+            val stCur = _uiState.value
+            if (stCur.displayedPlaylist == playlist && stCur.displayedTrackIndex == index) return
+        }
         val st = _uiState.value
         if (st.activeBaseUrl.isBlank() || index < 0) return
         lastLoadedLyricsKey = key
+        _uiState.update { it.copy(lyrics = LyricsPayload()) }
         scope.launch {
             val payload = api.getLyrics(st.activeBaseUrl, st.config.token, playlist, index)
-            if (payload != null && lastLoadedLyricsKey == key) {
-                _uiState.update { it.copy(lyrics = payload) }
+            if (lastLoadedLyricsKey == key) {
+                if (payload != null) {
+                    lastLyricsFailMs = 0L
+                    _uiState.update { it.copy(lyrics = payload) }
+                } else {
+                    lastLoadedLyricsKey = ""
+                    lastLyricsFailMs = SystemClock.elapsedRealtime()
+                }
             }
         }
     }
@@ -496,20 +676,31 @@ class RemotePlayerEngine private constructor(context: Context) {
             val idx = st.playerState.trackIndex
             val pl = st.playerState.playlist
             val pos = currentPosSec()
+            val wasPlaying = st.playerState.isPlaying
             _uiState.update { it.copy(outputMode = OutputMode.PHONE) }
             notifySessionChanged()
             scope.launch {
-                if (st.activeBaseUrl.isNotBlank() && st.playerState.isPlaying) {
+                if (st.activeBaseUrl.isNotBlank() && wasPlaying) {
                     api.postControl(st.activeBaseUrl, st.config.token, "pause")
                 }
+                if (st.activeBaseUrl.isNotBlank() && pl.isNotBlank()) {
+                    val qTracks = if (pl == st.selectedPlaylist && st.tracks.isNotEmpty()) {
+                        st.tracks
+                    } else {
+                        api.getTracks(st.activeBaseUrl, st.config.token, pl).orEmpty()
+                    }
+                    phoneQueuePlaylist = pl
+                    phoneQueueTracks = qTracks
+                }
                 if (idx >= 0) {
-                    startPhoneStream(pl, idx, st.playerState.track, pos)
+                    startPhoneStream(pl, idx, st.playerState.track, pos, autoPlay = wasPlaying)
                 }
             }
         } else {
             val pos = currentPosSec()
             val pl = st.phonePlaylist
             val idx = st.phoneTrackIndex
+            val wasPlaying = st.phonePlaying
             exoPlayer?.pause()
             _uiState.update { it.copy(outputMode = OutputMode.PC, phonePlaying = false) }
             notifySessionChanged()
@@ -522,10 +713,18 @@ class RemotePlayerEngine private constructor(context: Context) {
                         JSONObject().put("active", false)
                     )
                     if (idx >= 0) {
-                        val body = JSONObject().put("playlist", pl).put("index", idx).put("position", pos)
-                        api.postControl(st.activeBaseUrl, st.config.token, "play", body)?.let { ps ->
-                            _uiState.update { it.copy(playerState = ps) }
-                            updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
+                        val body = JSONObject()
+                            .put("playlist", pl)
+                            .put("index", idx)
+                            .put("position", pos)
+                            .put("auto_play", wasPlaying)
+                        var ps = api.postControl(st.activeBaseUrl, st.config.token, "play", body)
+                        if (ps != null && ps.isPlaying && !wasPlaying) {
+                            ps = api.postControl(st.activeBaseUrl, st.config.token, "pause") ?: ps
+                        }
+                        ps?.let { stateResp ->
+                            _uiState.update { it.copy(playerState = stateResp) }
+                            updateClock(stateResp.position, stateResp.duration, stateResp.isPlaying, force = true)
                             notifySessionChanged()
                         }
                     }
@@ -534,17 +733,28 @@ class RemotePlayerEngine private constructor(context: Context) {
         }
     }
 
-    private fun startPhoneStream(playlist: String, index: Int, track: TrackSummary, startSec: Double) {
+    private fun startPhoneStream(
+        playlist: String,
+        index: Int,
+        track: TrackSummary,
+        startSec: Double,
+        autoPlay: Boolean = true,
+        isRetry: Boolean = false
+    ) {
         val st = _uiState.value
         val ctrl = exoPlayer ?: return
         if (st.activeBaseUrl.isBlank() || index < 0) return
+
+        if (!isRetry) {
+            consecutiveStreamErrors = 0
+        }
 
         val effQuality = st.config.streamQuality.resolveForRoute(st.activeRoute)
         phoneActiveQuality = effQuality
         phoneTranscodeOffsetSec = if (effQuality == "lossless") 0.0 else startSec
 
         val streamUrl = api.buildStreamUrl(st.activeBaseUrl, st.config.token, playlist, index, effQuality, startSec)
-        val coverUrl = api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index)
+        val coverUrl = api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index, track.cacheTag)
         val item = MediaItem.Builder()
             .setUri(streamUrl)
             .setMediaMetadata(
@@ -558,11 +768,12 @@ class RemotePlayerEngine private constructor(context: Context) {
             .build()
 
         ctrl.setMediaItem(item)
+        ctrl.playWhenReady = autoPlay
         ctrl.prepare()
         if (effQuality == "lossless" && startSec > 0.2) {
             ctrl.seekTo((startSec * 1000.0).toLong())
         }
-        ctrl.play()
+        if (autoPlay) ctrl.play() else ctrl.pause()
 
         _uiState.update {
             it.copy(
@@ -570,28 +781,32 @@ class RemotePlayerEngine private constructor(context: Context) {
                 phonePlaylist = playlist,
                 phoneTrackIndex = index,
                 phoneDurationSec = track.duration,
-                phonePlaying = true
+                phonePlaying = autoPlay
             )
         }
-        updateClock(startSec, track.duration, true, force = true)
-        ensureArtworkCached(playlist, index)
-        sendPhoneMirrorSync(true, playlist, index, startSec, true)
-        ensureLyricsLoaded(playlist, index)
+        updateClock(startSec, track.duration, autoPlay, force = true)
+        ensureArtworkCached(playlist, index, track)
+        sendPhoneMirrorSync(true, playlist, index, startSec, autoPlay)
+        ensureLyricsLoaded(playlist, index, track)
         notifySessionChanged()
     }
 
     fun playTrack(track: TrackSummary, playlist: String = _uiState.value.selectedPlaylist) {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
-            startPhoneStream(playlist, track.index, track, 0.0)
+            if (playlist == st.selectedPlaylist && st.tracks.isNotEmpty()) {
+                phoneQueuePlaylist = playlist
+                phoneQueueTracks = st.tracks
+            }
+            startPhoneStream(playlist, track.index, track, 0.0, autoPlay = true)
         } else {
             scope.launch {
                 val body = JSONObject().put("playlist", playlist).put("index", track.index).put("position", 0.0)
                 api.postControl(st.activeBaseUrl, st.config.token, "play", body)?.let { ps ->
                     _uiState.update { it.copy(playerState = ps) }
                     updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
-                    ensureArtworkCached(ps.playlist, ps.trackIndex)
-                    ensureLyricsLoaded(ps.playlist, ps.trackIndex)
+                    ensureArtworkCached(ps.playlist, ps.trackIndex, ps.track)
+                    ensureLyricsLoaded(ps.playlist, ps.trackIndex, ps.track)
                     notifySessionChanged()
                 }
             }
@@ -602,7 +817,18 @@ class RemotePlayerEngine private constructor(context: Context) {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
             val ctrl = exoPlayer ?: return
-            if (ctrl.isPlaying) ctrl.pause() else ctrl.play()
+            if (ctrl.isPlaying) {
+                ctrl.pause()
+            } else if (ctrl.playbackState == Player.STATE_ENDED) {
+                if (phoneActiveQuality == "lossless") {
+                    ctrl.seekTo(0L)
+                    ctrl.play()
+                } else {
+                    st.phoneTrack?.let { startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, it, 0.0, autoPlay = true) }
+                }
+            } else {
+                ctrl.play()
+            }
         } else {
             sendPcControl("toggle")
         }
@@ -611,7 +837,7 @@ class RemotePlayerEngine private constructor(context: Context) {
     fun nextTrack() {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
-            val list = st.tracks
+            val list = currentPhoneQueue(st)
             if (list.isEmpty()) return
             val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
             val next = if (st.playerState.shuffle && list.size > 1) {
@@ -621,7 +847,7 @@ class RemotePlayerEngine private constructor(context: Context) {
             } else {
                 list[(curPos + 1).coerceAtLeast(0) % list.size]
             }
-            startPhoneStream(st.selectedPlaylist, next.index, next, 0.0)
+            startPhoneStream(st.phonePlaylist, next.index, next, 0.0, autoPlay = true)
         } else {
             sendPcControl("next")
         }
@@ -630,7 +856,7 @@ class RemotePlayerEngine private constructor(context: Context) {
     fun previousTrack() {
         val st = _uiState.value
         if (st.outputMode == OutputMode.PHONE) {
-            val list = st.tracks
+            val list = currentPhoneQueue(st)
             if (list.isEmpty()) return
             if (currentPosSec() > 5.0) {
                 seekTo(0.0)
@@ -639,7 +865,7 @@ class RemotePlayerEngine private constructor(context: Context) {
             val curPos = list.indexOfFirst { it.index == st.phoneTrackIndex }
             val prevPos = if (curPos <= 0) list.lastIndex else curPos - 1
             val prev = list[prevPos]
-            startPhoneStream(st.selectedPlaylist, prev.index, prev, 0.0)
+            startPhoneStream(st.phonePlaylist, prev.index, prev, 0.0, autoPlay = true)
         } else {
             sendPcControl("prev")
         }
@@ -655,7 +881,9 @@ class RemotePlayerEngine private constructor(context: Context) {
                 updateClock(clamped, dur, st.phonePlaying, force = true)
                 sendPhoneMirrorSync(true, st.phonePlaylist, st.phoneTrackIndex, clamped, st.phonePlaying)
             } else {
-                st.phoneTrack?.let { startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, it, clamped) }
+                st.phoneTrack?.let {
+                    startPhoneStream(st.phonePlaylist, st.phoneTrackIndex, it, clamped, autoPlay = st.phonePlaying)
+                }
             }
         } else {
             updateClock(clamped, dur, st.playerState.isPlaying, force = true)
@@ -666,7 +894,15 @@ class RemotePlayerEngine private constructor(context: Context) {
     fun setPcVolume(volume: Double) {
         val v = volume.coerceIn(0.0, 1.0)
         _uiState.update { it.copy(playerState = it.playerState.copy(volume = v)) }
-        sendPcControl("volume", JSONObject().put("volume", v))
+        val st = _uiState.value
+        if (st.activeBaseUrl.isBlank()) return
+        volumeJob?.cancel()
+        volumeJob = scope.launch {
+            api.postControl(st.activeBaseUrl, st.config.token, "volume", JSONObject().put("volume", v))?.let { ps ->
+                _uiState.update { it.copy(playerState = ps) }
+                notifySessionChanged()
+            }
+        }
     }
 
     fun adjustPcVolumeBy(delta: Double) {
@@ -677,12 +913,17 @@ class RemotePlayerEngine private constructor(context: Context) {
         sendPcControl("mute", JSONObject().put("muted", !_uiState.value.playerState.pcMuted))
     }
 
-    fun cyclePlayMode() {
+    fun setPlayMode(mode: Int) {
+        val clamped = mode.coerceIn(0, 2)
         val ps = _uiState.value.playerState
-        val nextMode = (ps.playMode + 1) % 3
-        _uiState.update { it.copy(playerState = it.playerState.copy(playMode = nextMode)) }
+        _uiState.update { it.copy(playerState = it.playerState.copy(playMode = clamped)) }
         notifySessionChanged()
-        sendPcControl("mode", JSONObject().put("play_mode", nextMode).put("shuffle", ps.shuffle))
+        sendPcControl("mode", JSONObject().put("play_mode", clamped).put("shuffle", ps.shuffle))
+    }
+
+    fun cyclePlayMode() {
+        val nextMode = (_uiState.value.playerState.playMode + 1) % 3
+        setPlayMode(nextMode)
     }
 
     fun toggleShuffle() {
@@ -693,10 +934,10 @@ class RemotePlayerEngine private constructor(context: Context) {
         sendPcControl("mode", JSONObject().put("play_mode", ps.playMode).put("shuffle", nextShuffle))
     }
 
-    fun coverUrlFor(playlist: String, index: Int): String? {
+    fun coverUrlFor(playlist: String, index: Int, track: TrackSummary? = null): String? {
         val st = _uiState.value
         if (st.activeBaseUrl.isBlank() || index < 0) return null
-        return api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index)
+        return api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index, track?.cacheTag ?: "")
     }
 
     private fun sendPcControl(action: String, payload: JSONObject = JSONObject()) {
@@ -706,8 +947,8 @@ class RemotePlayerEngine private constructor(context: Context) {
             api.postControl(st.activeBaseUrl, st.config.token, action, payload)?.let { ps ->
                 _uiState.update { it.copy(playerState = ps) }
                 updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
-                ensureArtworkCached(ps.playlist, ps.trackIndex)
-                ensureLyricsLoaded(ps.playlist, ps.trackIndex)
+                ensureArtworkCached(ps.playlist, ps.trackIndex, ps.track)
+                ensureLyricsLoaded(ps.playlist, ps.trackIndex, ps.track)
                 notifySessionChanged()
             }
         }

@@ -155,15 +155,15 @@ fun AppleMusicLyricsView(
     onSeek: (Double) -> Unit
 ) {
     val clock by clockFlow.collectAsState()
-    var livePosSec by remember { mutableDoubleStateOf(clock.currentPosSec(SystemClock.elapsedRealtime())) }
+    val livePosState = remember { mutableDoubleStateOf(clock.currentPosSec(SystemClock.elapsedRealtime())) }
 
-    // Native 60-120 FPS frame clock scoped strictly to the lyrics view
+    // Native 60-120 FPS frame clock scoped strictly to active karaoke / interlude readers
     LaunchedEffect(clock) {
-        livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+        livePosState.doubleValue = clock.currentPosSec(SystemClock.elapsedRealtime())
         if (clock.isPlaying) {
             while (true) {
                 withFrameNanos {
-                    livePosSec = clock.currentPosSec(SystemClock.elapsedRealtime())
+                    livePosState.doubleValue = clock.currentPosSec(SystemClock.elapsedRealtime())
                 }
             }
         }
@@ -188,14 +188,24 @@ fun AppleMusicLyricsView(
         }
     }
 
-    val activeIdx = remember(lyrics, (livePosSec * 20).toInt()) {
-        lyrics.findActiveLineIndex(livePosSec)
+    val activeIdx by remember(lyrics) {
+        derivedStateOf { lyrics.findActiveLineIndex(livePosState.doubleValue) }
     }
+    val showIntroDots by remember(lyrics) {
+        derivedStateOf {
+            val first = lyrics.lines.firstOrNull() ?: return@derivedStateOf false
+            first.timeSec >= INTERLUDE_MIN_GAP_SEC &&
+                livePosState.doubleValue >= 0.0 &&
+                livePosState.doubleValue < (first.timeSec - 0.15)
+        }
+    }
+    val posProvider = remember(livePosState) { { livePosState.doubleValue } }
 
-    LaunchedEffect(activeIdx, userBrowsing, viewportHeightPx) {
+    LaunchedEffect(activeIdx, showIntroDots, userBrowsing, viewportHeightPx) {
         if (!userBrowsing && activeIdx >= 0 && activeIdx < lyrics.lines.size && viewportHeightPx > 0) {
+            val targetIndex = activeIdx + (if (showIntroDots) 1 else 0)
             listState.animateScrollToItem(
-                index = activeIdx,
+                index = targetIndex,
                 scrollOffset = -(viewportHeightPx * 0.28f).toInt()
             )
         }
@@ -234,10 +244,6 @@ fun AppleMusicLyricsView(
                 )
             }
         } else {
-            // Check intro interlude before first line
-            val introGap = lyrics.lines.firstOrNull()?.let { it.timeSec >= INTERLUDE_MIN_GAP_SEC } == true
-            val showIntroDots = introGap && livePosSec >= 0.0 && livePosSec < (lyrics.lines.first().timeSec - 0.15)
-
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -248,9 +254,11 @@ fun AppleMusicLyricsView(
             ) {
                 if (showIntroDots) {
                     item(key = "interlude_intro", contentType = "interlude") {
+                        val firstTime = lyrics.lines.first().timeSec.coerceAtLeast(1.0)
                         InterludeDots(
-                            progress = (livePosSec / lyrics.lines.first().timeSec.coerceAtLeast(1.0)).toFloat(),
-                            phaseSec = livePosSec
+                            startSec = 0.0,
+                            endSec = firstTime,
+                            posProvider = posProvider
                         )
                     }
                 }
@@ -266,28 +274,24 @@ fun AppleMusicLyricsView(
                     val gapAfter = if (nextLine != null && line.endSec > line.timeSec) {
                         nextLine.timeSec - line.endSec
                     } else 0.0
-                    val showGapDots = gapAfter >= INTERLUDE_MIN_GAP_SEC &&
-                        livePosSec >= line.endSec &&
-                        nextLine != null &&
-                        livePosSec < nextLine.timeSec - 0.15
 
                     Column(modifier = Modifier.fillMaxWidth()) {
                         LyricLineBlock(
                             line = line,
                             isActive = isActive,
                             isPast = isPast,
-                            livePosSec = if (isActive) livePosSec else -1.0,
+                            posProvider = posProvider,
                             showRomaji = showRomaji,
                             showThai = showThai,
                             showEnglish = showEnglish,
                             onClick = { if (line.timeSec >= 0.0) onSeek(line.timeSec) }
                         )
 
-                        if (showGapDots) {
-                            Spacer(Modifier.height(14.dp))
-                            InterludeDots(
-                                progress = ((livePosSec - line.endSec) / gapAfter.coerceAtLeast(0.5)).toFloat(),
-                                phaseSec = livePosSec
+                        if (nextLine != null && gapAfter >= INTERLUDE_MIN_GAP_SEC) {
+                            GapInterludeSlot(
+                                gapStartSec = line.endSec,
+                                gapEndSec = nextLine.timeSec,
+                                posProvider = posProvider
                             )
                         }
                     }
@@ -370,7 +374,7 @@ private fun LyricLineBlock(
     line: LyricLine,
     isActive: Boolean,
     isPast: Boolean,
-    livePosSec: Double,
+    posProvider: () -> Double,
     showRomaji: Boolean,
     showThai: Boolean,
     showEnglish: Boolean,
@@ -418,26 +422,8 @@ private fun LyricLineBlock(
             .padding(vertical = 2.dp),
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start
     ) {
-        if (isActive && line.words.isNotEmpty() && livePosSec >= 0.0) {
-            val rich = buildAnnotatedString {
-                for (w in line.words) {
-                    val p = LyricsPayload.computeWordProgress(w, livePosSec)
-                    val col = when {
-                        p >= 1f -> Color.White
-                        p > 0f -> lerp(MonoColors.Accent, Color.White, 0.35f + 0.65f * p)
-                        else -> Color.White.copy(alpha = 0.42f)
-                    }
-                    withStyle(SpanStyle(color = col, fontWeight = FontWeight.Bold)) {
-                        append(w.text)
-                    }
-                }
-            }
-            Text(
-                rich,
-                fontSize = 23.sp,
-                lineHeight = 30.sp,
-                textAlign = textAlign
-            )
+        if (isActive && line.words.isNotEmpty()) {
+            KaraokeMainText(words = line.words, posProvider = posProvider, textAlign = textAlign)
         } else {
             Text(
                 line.text,
@@ -451,21 +437,8 @@ private fun LyricLineBlock(
 
         if (showRomaji && line.romaji.isNotBlank()) {
             Spacer(Modifier.height(3.dp))
-            if (isActive && line.romajiWords.isNotEmpty() && livePosSec >= 0.0) {
-                val rRich = buildAnnotatedString {
-                    for (w in line.romajiWords) {
-                        val p = LyricsPayload.computeWordProgress(w, livePosSec)
-                        val col = when {
-                            p >= 1f -> Color.White.copy(alpha = 0.92f)
-                            p > 0f -> lerp(MonoColors.Accent, Color.White, 0.45f * p)
-                            else -> Color.White.copy(alpha = 0.42f)
-                        }
-                        withStyle(SpanStyle(color = col, fontWeight = FontWeight.Medium)) {
-                            append(w.text)
-                        }
-                    }
-                }
-                Text(rRich, fontSize = 13.sp, lineHeight = 18.sp, textAlign = textAlign)
+            if (isActive && line.romajiWords.isNotEmpty()) {
+                KaraokeRomajiText(words = line.romajiWords, posProvider = posProvider, textAlign = textAlign)
             } else {
                 Text(
                     line.romaji,
@@ -502,21 +475,92 @@ private fun LyricLineBlock(
 }
 
 @Composable
-private fun InterludeDots(progress: Float, phaseSec: Double) {
+private fun KaraokeMainText(
+    words: List<LyricWord>,
+    posProvider: () -> Double,
+    textAlign: TextAlign
+) {
+    val livePosSec = posProvider()
+    val rich = buildAnnotatedString {
+        for (w in words) {
+            val p = LyricsPayload.computeWordProgress(w, livePosSec)
+            val col = when {
+                p >= 1f -> Color.White
+                p > 0f -> lerp(MonoColors.Accent, Color.White, 0.35f + 0.65f * p)
+                else -> Color.White.copy(alpha = 0.42f)
+            }
+            withStyle(SpanStyle(color = col, fontWeight = FontWeight.Bold)) {
+                append(w.text)
+            }
+        }
+    }
+    Text(
+        rich,
+        fontSize = 23.sp,
+        lineHeight = 30.sp,
+        textAlign = textAlign
+    )
+}
+
+@Composable
+private fun KaraokeRomajiText(
+    words: List<LyricWord>,
+    posProvider: () -> Double,
+    textAlign: TextAlign
+) {
+    val livePosSec = posProvider()
+    val rRich = buildAnnotatedString {
+        for (w in words) {
+            val p = LyricsPayload.computeWordProgress(w, livePosSec)
+            val col = when {
+                p >= 1f -> Color.White.copy(alpha = 0.92f)
+                p > 0f -> lerp(MonoColors.Accent, Color.White, 0.45f * p)
+                else -> Color.White.copy(alpha = 0.42f)
+            }
+            withStyle(SpanStyle(color = col, fontWeight = FontWeight.Medium)) {
+                append(w.text)
+            }
+        }
+    }
+    Text(rRich, fontSize = 13.sp, lineHeight = 18.sp, textAlign = textAlign)
+}
+
+@Composable
+private fun GapInterludeSlot(
+    gapStartSec: Double,
+    gapEndSec: Double,
+    posProvider: () -> Double
+) {
+    val visible by remember(gapStartSec, gapEndSec, posProvider) {
+        derivedStateOf {
+            val t = posProvider()
+            t >= gapStartSec && t < gapEndSec - 0.15
+        }
+    }
+    if (visible) {
+        Spacer(Modifier.height(14.dp))
+        InterludeDots(startSec = gapStartSec, endSec = gapEndSec, posProvider = posProvider)
+    }
+}
+
+@Composable
+private fun InterludeDots(startSec: Double, endSec: Double, posProvider: () -> Double) {
+    val span = (endSec - startSec).coerceAtLeast(0.5)
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(vertical = 4.dp)
     ) {
-        val clamped = progress.coerceIn(0f, 1f)
         for (i in 0..2) {
-            val threshold = (i + 1) / 3f
-            val baseAlpha = if (clamped >= threshold) 0.95f else 0.35f + 0.55f * ((clamped - (i / 3f)) * 3f).coerceIn(0f, 1f)
-            val pulse = 0.88f + 0.16f * sin(phaseSec * 3.0 + i * 0.9).toFloat()
             Box(
                 modifier = Modifier
                     .size(10.dp)
                     .graphicsLayer {
+                        val t = posProvider()
+                        val clamped = ((t - startSec) / span).toFloat().coerceIn(0f, 1f)
+                        val threshold = (i + 1) / 3f
+                        val baseAlpha = if (clamped >= threshold) 0.95f else 0.35f + 0.55f * ((clamped - (i / 3f)) * 3f).coerceIn(0f, 1f)
+                        val pulse = 0.88f + 0.16f * sin(t * 3.0 + i * 0.9).toFloat()
                         scaleX = pulse
                         scaleY = pulse
                         alpha = baseAlpha

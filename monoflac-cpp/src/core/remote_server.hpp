@@ -1,8 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include <QObject>
 #include <QProcess>
@@ -31,7 +35,7 @@ struct RemotePlaybackSnapshot {
 
 struct RemoteCallbacks {
     std::function<RemotePlaybackSnapshot()> get_snapshot;
-    std::function<void(const std::string& playlist, int index, double position_sec)> play_track;
+    std::function<void(const std::string& playlist, int index, double position_sec, bool auto_play)> play_track;
     std::function<void()> play;
     std::function<void()> pause;
     std::function<void()> toggle_play_pause;
@@ -68,7 +72,7 @@ public:
     quint16 port() const { return server_.serverPort(); }
 
     bool startQuickTunnel();
-    void stopQuickTunnel();
+    void stopQuickTunnel(bool synchronous = false);
 
     // Static cross-platform network & pairing helpers
     static bool isTailscaleIpv4(const std::string& ip);
@@ -92,16 +96,33 @@ private slots:
 private:
     struct ClientConn;
 
+    struct AsyncState {
+        std::atomic<bool> alive{true};
+        std::mutex invoke_mutex;
+        RemoteServer* target = nullptr;
+    };
+
+    struct AuthFailureState {
+        int count = 0;
+        qint64 window_start_ms = 0;
+        qint64 blocked_until_ms = 0;
+    };
+
     void handleHttpRequest(ClientConn* conn);
     void sendJson(QTcpSocket* sock, int status_code, const QByteArray& reason, const QByteArray& body, bool head_only = false);
     void sendBytes(QTcpSocket* sock, int status_code, const QByteArray& reason,
                    const QByteArray& content_type, const QByteArray& body,
                    const QByteArray& extra_headers = {}, bool head_only = false);
+    void startDirectFileStream(QTcpSocket* sock, const std::string& file_path,
+                               const QByteArray& range_header, bool head_only);
     void handleStreamRequest(QTcpSocket* sock, const std::string& playlist, int index,
                              const std::string& quality, double start_sec,
                              const QByteArray& range_header, bool head_only);
     void handleControlRequest(QTcpSocket* sock, const std::string& action, const QByteArray& body);
     bool isAuthorized(const QByteArray& auth_header, const QString& query_token) const;
+    bool isPeerRateLimited(const std::string& peer_ip, qint64 now_ms);
+    void recordAuthFailure(const std::string& peer_ip, qint64 now_ms);
+    void clearAuthFailure(const std::string& peer_ip);
     QByteArray buildStateJson() const;
 
     PlaylistStore* store_ = nullptr;
@@ -111,6 +132,8 @@ private:
     std::string custom_tunnel_url_;
     std::string quick_tunnel_url_;
     QProcess* tunnel_proc_ = nullptr;
+    std::shared_ptr<AsyncState> async_state_;
+    std::unordered_map<std::string, AuthFailureState> auth_failures_;
 };
 
 }  // namespace monoflac

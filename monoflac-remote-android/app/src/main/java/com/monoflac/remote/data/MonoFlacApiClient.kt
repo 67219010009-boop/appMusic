@@ -9,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class MonoFlacApiClient {
@@ -25,7 +26,8 @@ class MonoFlacApiClient {
         .readTimeout(2, TimeUnit.SECONDS)
         .build()
 
-    private fun enc(s: String): String = URLEncoder.encode(s, StandardCharsets.UTF_8.name())
+    internal fun enc(s: String): String =
+        URLEncoder.encode(s, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
     suspend fun ping(baseUrl: String): Boolean = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank()) return@withContext false
@@ -212,8 +214,16 @@ class MonoFlacApiClient {
         )
     }
 
-    fun buildCoverUrl(baseUrl: String, token: String, playlist: String, index: Int): String =
-        "${PairingUriParser.normalizeUrl(baseUrl)}/api/cover?playlist=${enc(playlist)}&index=$index&token=${enc(token)}"
+    fun buildCoverUrl(
+        baseUrl: String,
+        token: String,
+        playlist: String,
+        index: Int,
+        cacheTag: String = ""
+    ): String {
+        val versionParam = if (cacheTag.isNotBlank()) "&v=${enc(cacheTag)}" else ""
+        return "${PairingUriParser.normalizeUrl(baseUrl)}/api/cover?playlist=${enc(playlist)}&index=$index&token=${enc(token)}$versionParam"
+    }
 
     fun buildStreamUrl(
         baseUrl: String,
@@ -224,7 +234,7 @@ class MonoFlacApiClient {
         startSec: Double = 0.0
     ): String {
         val startParam = if (effectiveQuality != "lossless" && startSec > 0.1) {
-            "&start=${"%.2f".format(startSec)}"
+            "&start=${"%.2f".format(Locale.US, startSec)}"
         } else {
             ""
         }

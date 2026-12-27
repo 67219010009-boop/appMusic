@@ -23,8 +23,50 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.*
 import com.google.zxing.common.HybridBinarizer
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Copies the CameraX Y-plane into a tightly packed width*height byte array,
+ * handling rowStride padding and non-unit pixelStride present on Xiaomi/Samsung/Qualcomm devices.
+ */
+internal fun extractTightYPlane(
+    buf: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int
+): ByteArray {
+    val out = ByteArray(width * height)
+    val dup = buf.duplicate()
+    val basePos = dup.position()
+    val limit = dup.limit()
+    if (pixelStride == 1 && rowStride == width) {
+        val copyLen = minOf(out.size, limit - basePos)
+        dup.get(out, 0, copyLen)
+        return out
+    }
+    var dstOffset = 0
+    for (row in 0 until height) {
+        val rowStart = basePos + row * rowStride
+        if (rowStart >= limit) break
+        if (pixelStride == 1) {
+            val copyLen = minOf(width, limit - rowStart)
+            dup.position(rowStart)
+            dup.get(out, dstOffset, copyLen)
+        } else {
+            for (col in 0 until width) {
+                val srcIdx = rowStart + col * pixelStride
+                if (srcIdx >= limit) break
+                out[dstOffset + col] = dup.get(srcIdx)
+            }
+        }
+        dstOffset += width
+    }
+    return out
+}
 
 @Composable
 fun QrScannerScreen(
@@ -54,8 +96,16 @@ fun QrScannerScreen(
     ) {
         if (hasPermission) {
             val handled = remember { AtomicBoolean(false) }
+            val disposed = remember { AtomicBoolean(false) }
+            val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
             val executor = remember { Executors.newSingleThreadExecutor() }
-            DisposableEffect(Unit) { onDispose { executor.shutdown() } }
+            DisposableEffect(Unit) {
+                onDispose {
+                    disposed.set(true)
+                    runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
+                    executor.shutdown()
+                }
+            }
 
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -63,7 +113,9 @@ fun QrScannerScreen(
                     val previewView = PreviewView(ctx)
                     val cameraFuture = ProcessCameraProvider.getInstance(ctx)
                     cameraFuture.addListener({
-                        val provider = cameraFuture.get()
+                        if (disposed.get()) return@addListener
+                        val provider = runCatching { cameraFuture.get() }.getOrNull() ?: return@addListener
+                        cameraProviderRef.set(provider)
                         val preview = Preview.Builder().build().also {
                             it.setSurfaceProvider(previewView.surfaceProvider)
                         }
@@ -75,11 +127,15 @@ fun QrScannerScreen(
                         }
                         analysis.setAnalyzer(executor) { proxy ->
                             try {
-                                if (handled.get()) return@setAnalyzer
+                                if (handled.get() || disposed.get()) return@setAnalyzer
                                 val plane = proxy.planes.firstOrNull() ?: return@setAnalyzer
-                                val buf = plane.buffer
-                                val bytes = ByteArray(buf.remaining())
-                                buf.get(bytes)
+                                val bytes = extractTightYPlane(
+                                    buf = plane.buffer,
+                                    width = proxy.width,
+                                    height = proxy.height,
+                                    rowStride = plane.rowStride,
+                                    pixelStride = plane.pixelStride
+                                )
                                 val src = PlanarYUVLuminanceSource(
                                     bytes, proxy.width, proxy.height, 0, 0, proxy.width, proxy.height, false
                                 )

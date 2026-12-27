@@ -1,6 +1,7 @@
 package com.monoflac.remote.data
 
 import androidx.compose.runtime.Immutable
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -68,7 +69,10 @@ data class TrackSummary(
     val channels: Int = 2,
     val duration: Double = 0.0,
     val spec: String = ""
-)
+) {
+    val cacheTag: String
+        get() = "${title}_${artist}_${duration.toInt()}".hashCode().toUInt().toString(16)
+}
 
 @Immutable
 data class PlayerState(
@@ -183,5 +187,5 @@ fun formatDuration(seconds: Double): String {
     val total = seconds.toLong()
     val mins = total / 60
     val secs = total % 60
-    return "%02d:%02d".format(mins, secs)
+    return "%02d:%02d".format(Locale.US, mins, secs)
 }

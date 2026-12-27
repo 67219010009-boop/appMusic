@@ -350,23 +350,40 @@ std::vector<std::string> scanPathsRecursively(const std::vector<std::string>& pa
     std::vector<std::string> found;
     std::error_code ec;
     for (const auto& p : paths) {
+        ec.clear();
         fs::path fp = utf8Path(p);
-        if (fs::is_regular_file(fp, ec)) {
+        if (fs::is_regular_file(fp, ec) && !ec) {
             if (isSupportedAudioFile(p)) {
-                found.push_back(pathToUtf8(fs::absolute(fp, ec)));
+                std::error_code abs_ec;
+                fs::path abs_p = fs::absolute(fp, abs_ec);
+                found.push_back(pathToUtf8(abs_ec ? fp : abs_p));
             }
-        } else if (fs::is_directory(fp, ec)) {
-            std::vector<std::string> dir_files;
-            for (const auto& entry : fs::recursive_directory_iterator(fp, fs::directory_options::skip_permission_denied, ec)) {
-                if (entry.is_regular_file(ec)) {
-                    std::string abs_utf8 = pathToUtf8(fs::absolute(entry.path(), ec));
-                    if (isSupportedAudioFile(abs_utf8)) {
-                        dir_files.push_back(std::move(abs_utf8));
+        } else {
+            ec.clear();
+            if (fs::is_directory(fp, ec) && !ec) {
+                std::vector<std::string> dir_files;
+                ec.clear();
+                fs::recursive_directory_iterator it(fp, fs::directory_options::skip_permission_denied, ec);
+                fs::recursive_directory_iterator end;
+                while (!ec && it != end) {
+                    std::error_code entry_ec;
+                    if (it->is_regular_file(entry_ec) && !entry_ec) {
+                        std::error_code abs_ec;
+                        fs::path abs_p = fs::absolute(it->path(), abs_ec);
+                        std::string abs_utf8 = pathToUtf8(abs_ec ? it->path() : abs_p);
+                        if (isSupportedAudioFile(abs_utf8)) {
+                            dir_files.push_back(std::move(abs_utf8));
+                        }
+                    }
+                    it.increment(ec);
+                    if (ec) {
+                        ec.clear();
+                        break;
                     }
                 }
+                std::sort(dir_files.begin(), dir_files.end());
+                found.insert(found.end(), dir_files.begin(), dir_files.end());
             }
-            std::sort(dir_files.begin(), dir_files.end());
-            found.insert(found.end(), dir_files.begin(), dir_files.end());
         }
     }
     return found;

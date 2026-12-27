@@ -26,6 +26,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startKeepAliveService() {
+        if (MonoFlacPlaybackService.isRunning) return
         val app = getApplication<Application>()
         val intent = Intent(app, MonoFlacPlaybackService::class.java)
         runCatching {
@@ -51,6 +52,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleSubtitle(kind: String) = engine.toggleSubtitle(kind)
     fun probeAllRoutes() = engine.probeAllRoutes()
     fun selectPlaylist(name: String) = engine.selectPlaylist(name)
+    fun refreshPlaylists() = engine.refreshPlaylists()
     fun switchOutputMode(target: OutputMode) = engine.switchOutputMode(target)
     fun playTrack(track: TrackSummary, playlist: String = uiState.value.selectedPlaylist) = engine.playTrack(track, playlist)
     fun togglePlayPause() = engine.togglePlayPause()
@@ -62,5 +64,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun togglePcMute() = engine.togglePcMute()
     fun cyclePlayMode() = engine.cyclePlayMode()
     fun toggleShuffle() = engine.toggleShuffle()
-    fun coverUrlFor(playlist: String, index: Int): String? = engine.coverUrlFor(playlist, index)
+    fun coverUrlFor(playlist: String, index: Int, track: TrackSummary? = null): String? =
+        engine.coverUrlFor(playlist, index, track)
 }

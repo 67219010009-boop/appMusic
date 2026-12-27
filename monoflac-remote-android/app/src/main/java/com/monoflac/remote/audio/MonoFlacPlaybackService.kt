@@ -37,12 +37,14 @@ class MonoFlacPlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var hybridPlayer: HybridMediaPlayer? = null
     private var mediaSession: MediaSession? = null
+    private var isForegroundStarted: Boolean = false
 
     private val cmdCycleRepeat = SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY)
     private val cmdToggleShuffle = SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY)
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         ensureNotificationChannel()
 
         engine = RemotePlayerEngine.getInstance(this)
@@ -127,16 +129,28 @@ class MonoFlacPlaybackService : MediaSessionService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Immediately satisfy Android 14 startForegroundService() contract even in PC Remote mode
-        val notif = buildBootstrapNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // Only promote on first start so subsequent intents do not clobber MediaStyle notification
+        if (!isForegroundStarted) {
+            val notif = buildBootstrapNotification()
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else {
+                    startForeground(NOTIFICATION_ID, notif)
+                }
+                isForegroundStarted = true
+            } catch (_: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         engine.ensureConnected()
         super.onStartCommand(intent, flags, startId)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun updateCustomLayout() {
@@ -172,7 +186,9 @@ class MonoFlacPlaybackService : MediaSessionService() {
 
     // Keep service alive while paused / minimized / split-screen — override default Media3 dismissal
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        super.onUpdateNotification(session, true)
+        runCatching {
+            super.onUpdateNotification(session, true)
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -184,6 +200,8 @@ class MonoFlacPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
+        isRunning = false
         engine.onSessionStateChanged = null
         exoPlayer?.let {
             engine.detachExoPlayer(it)
@@ -236,5 +254,8 @@ class MonoFlacPlaybackService : MediaSessionService() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_CYCLE_REPEAT = "com.monoflac.remote.CYCLE_REPEAT"
         const val ACTION_TOGGLE_SHUFFLE = "com.monoflac.remote.TOGGLE_SHUFFLE"
+
+        @Volatile
+        var isRunning: Boolean = false
     }
 }

@@ -1390,8 +1390,11 @@ void MainWindow::updateRemoteToggleUi(bool running) {
 void MainWindow::openRemoteDialog() {
     if (!remote_server_) return;
     if (!remote_dialog_) {
-        remote_dialog_ = new RemoteDialog(remote_server_, this);
-        connect(remote_dialog_, &RemoteDialog::settingsChanged, this, &MainWindow::saveAllSettings);
+        remote_dialog_ = new RemoteDialog(remote_server_, last_remote_port_, this);
+        connect(remote_dialog_, &RemoteDialog::settingsChanged, this, [this]() {
+            if (remote_dialog_) last_remote_port_ = remote_dialog_->configuredPort();
+            saveAllSettings();
+        });
     }
     remote_dialog_->show();
     remote_dialog_->raise();
@@ -1399,6 +1402,7 @@ void MainWindow::openRemoteDialog() {
 }
 
 void MainWindow::setupRemoteServer(const AppSettings& settings) {
+    last_remote_port_ = std::clamp(settings.remote_port, 1024, 65535);
     remote_server_ = new RemoteServer(&store_, this);
     remote_server_->setToken(settings.remote_token);
     remote_server_->setCustomTunnelUrl(settings.remote_tunnel_url);
@@ -1427,17 +1431,22 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         }
         return snap;
     };
-    cbs.play_track = [this](const std::string& playlist, int index, double position_sec) {
+    cbs.play_track = [this](const std::string& playlist, int index, double position_sec, bool auto_play) {
         consecutive_error_skips_ = 0;
         const std::string pl = playlist.empty() ? store_.activePlaylistName() : playlist;
-        if (playTrackAtIndex(index, pl) && position_sec > 0.1) {
-            engine_.seek(position_sec);
-            lbl_elapsed_->setText(QString::fromStdString(formatSeconds(position_sec)));
-            const double dur = effectiveDuration();
-            if (dur > 0.0) {
-                seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(position_sec / dur, 0.0, 1.0) * 1000.0)));
+        if (playTrackAtIndex(index, pl, true, auto_play)) {
+            if (position_sec > 0.1) {
+                engine_.seek(position_sec);
+                lbl_elapsed_->setText(QString::fromStdString(formatSeconds(position_sec)));
+                const double dur = effectiveDuration();
+                if (dur > 0.0) {
+                    seek_slider_->setValue(static_cast<int>(std::llround(std::clamp(position_sec / dur, 0.0, 1.0) * 1000.0)));
+                }
+                if (lyrics_view_) lyrics_view_->setPlaybackClock(position_sec, engine_.isPlaying());
             }
-            if (lyrics_view_) lyrics_view_->setPlaybackClock(position_sec, engine_.isPlaying());
+            if (!auto_play) {
+                updatePlayPauseUi(PlaybackState::Paused);
+            }
         }
     };
     cbs.play = [this]() {
@@ -1459,7 +1468,7 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         const int pct = std::clamp(static_cast<int>(std::llround(vol * 100.0)), 0, 100);
         if (pct > 0) pre_mute_vol_ = pct / 100.0;
         vol_slider_->setValue(pct);
-        saveAllSettings();
+        scheduleSettingsSave();
     };
     cbs.set_mode = [this](int pm, bool sh) {
         play_mode_ = std::clamp(pm, 0, 2);
@@ -1504,12 +1513,13 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
     };
     remote_server_->setCallbacks(std::move(cbs));
 
-    connect(remote_server_, &RemoteServer::runningChanged, this, [this](bool running, quint16) {
+    connect(remote_server_, &RemoteServer::runningChanged, this, [this](bool running, quint16 port) {
+        if (running && port > 0) last_remote_port_ = static_cast<int>(port);
         updateRemoteToggleUi(running);
     });
 
     if (settings.remote_enabled) {
-        remote_server_->start(static_cast<quint16>(std::clamp(settings.remote_port, 1024, 65535)));
+        remote_server_->start(static_cast<quint16>(last_remote_port_));
     }
     updateRemoteToggleUi(remote_server_->isRunning());
 }
@@ -1752,8 +1762,15 @@ void MainWindow::updateDacButtonUi(bool is_dac) {
 }
 
 void MainWindow::setNowPlayingText(const QString& text, bool is_error) {
+    const bool playing_visual = engine_.isPlaying() || phone_mirror_playing_;
+    if (text == now_playing_full_text_ &&
+        is_error == now_playing_is_error_ &&
+        playing_visual == now_playing_icon_playing_) {
+        return;
+    }
     now_playing_full_text_ = text;
     now_playing_is_error_ = is_error;
+    now_playing_icon_playing_ = playing_visual;
     if (lbl_now_playing_) {
         lbl_now_playing_->setProperty("error", is_error);
         repolish(lbl_now_playing_);
@@ -1761,7 +1778,7 @@ void MainWindow::setNowPlayingText(const QString& text, bool is_error) {
     if (lbl_now_playing_icon_) {
         QColor icon_color = is_error
             ? theme::danger()
-            : (engine_.isPlaying() ? theme::accent() : theme::textMuted());
+            : (playing_visual ? theme::accent() : theme::textMuted());
         lbl_now_playing_icon_->setPixmap(
             icons::pixmap(IconId::MusicNote, 14, icon_color, std::max<qreal>(2.0, devicePixelRatioF())));
     }
@@ -1818,11 +1835,21 @@ void MainWindow::saveAllSettings() {
     s.lyrics_show_en = lyrics_show_en_;
     if (remote_server_) {
         s.remote_enabled = remote_server_->isRunning();
-        s.remote_port = remote_server_->isRunning() ? remote_server_->port() : 8765;
+        s.remote_port = remote_server_->isRunning() ? remote_server_->port() : last_remote_port_;
         s.remote_token = remote_server_->token();
         s.remote_tunnel_url = remote_server_->customTunnelUrl();
     }
     store_.saveSettings(s);
+}
+
+void MainWindow::scheduleSettingsSave() {
+    if (!settings_save_timer_) {
+        settings_save_timer_ = new QTimer(this);
+        settings_save_timer_->setSingleShot(true);
+        settings_save_timer_->setInterval(500);
+        connect(settings_save_timer_, &QTimer::timeout, this, &MainWindow::saveAllSettings);
+    }
+    settings_save_timer_->start();
 }
 
 void MainWindow::openNewPlaylistDialog() {
@@ -2336,9 +2363,9 @@ void MainWindow::removeSelectedTrack() {
     updateTrackActionStates();
 }
 
-bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, bool sync_shuffle_history) {
+bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, bool sync_shuffle_history, bool auto_play) {
     std::string target_pl = playlist_name.empty() ? store_.activePlaylistName() : playlist_name;
-    auto& list = store_.tracksMut(target_pl);
+    const auto& list = store_.tracks(target_pl);
     if (index < 0 || index >= static_cast<int>(list.size())) return false;
 
     const TrackInfo track = list[static_cast<size_t>(index)];
@@ -2350,7 +2377,7 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, b
         return false;
     }
 
-    if (!engine_.load(track.path, true, 0.0)) {
+    if (!engine_.load(track.path, auto_play, 0.0)) {
         setNowPlayingText(QStringLiteral("Error loading track"), true);
         return false;
     }
@@ -2378,6 +2405,7 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, b
     lbl_elapsed_->setText(QStringLiteral("00:00"));
     lbl_total_->setText(QString::fromStdString(formatSeconds(track.duration)));
     seek_slider_->setValue(0);
+    updatePlayPauseUi(auto_play ? PlaybackState::Playing : PlaybackState::Paused);
 
     if (store_.activePlaylistName() == playing_playlist_) {
         updateActiveTrackRowVisuals(prev_active_row, index);
@@ -2393,115 +2421,41 @@ bool MainWindow::playTrackAtIndex(int index, const std::string& playlist_name, b
             track.duration,
             index,
             QString());
-        mpris_->updatePlaybackStatus(QStringLiteral("Playing"));
+        mpris_->updatePlaybackStatus(auto_play ? QStringLiteral("Playing") : QStringLiteral("Paused"));
         mpris_->emitSeeked(0.0);
     }
 
     // Load lyrics, cover art, and MPRIS art cache off the UI thread with generation guard
-    QPointer<MainWindow> self(this);
-    auto state = async_state_;
-    std::string track_path = track.path;
-    std::string track_title = track.title;
-    std::string track_artist = track.artist;
-    std::string track_album = track.album;
-    std::string track_embedded_lyrics = track.embedded_lyrics;
-    const double track_duration = track.duration;
-
-    QThreadPool::globalInstance()->start(QRunnable::create(
-        [self, state, gen, target_pl, index, track_duration,
-         track_path = std::move(track_path),
-         track_title = std::move(track_title),
-         track_artist = std::move(track_artist),
-         track_album = std::move(track_album),
-         track_embedded_lyrics = std::move(track_embedded_lyrics)]() mutable {
-            if (!state->alive.load(std::memory_order_acquire)) {
-                return;
-            }
-            auto lyrics = loadLyricsForAudioFile(track_path, track_embedded_lyrics);
-            std::string newly_probed_lyrics;
-            if (lyrics.empty() && track_embedded_lyrics.empty()) {
-                TrackInfo probed = extractTrackInfo(track_path);
-                if (!probed.embedded_lyrics.empty()) {
-                    newly_probed_lyrics = probed.embedded_lyrics;
-                    lyrics = loadLyricsForAudioFile(track_path, newly_probed_lyrics);
-                }
-            }
-            if (!state->alive.load(std::memory_order_acquire)) {
-                return;
-            }
-            auto cover_bytes = extractCoverArtBytes(track_path);
-#ifdef MONOFLAC_ENABLE_MPRIS
-            QString art_url = cover_bytes.empty()
-                ? QString()
-                : writeMprisCoverArtUrl(track_path, cover_bytes, gen);
-#else
-            QString art_url;
-#endif
-
-            std::lock_guard<std::mutex> lock(state->invoke_mutex);
-            if (!state->target) return;
-            QMetaObject::invokeMethod(
-                state->target,
-                [self, gen, index, track_duration,
-                 target_pl = std::move(target_pl),
-                 track_path = std::move(track_path),
-                 track_title = std::move(track_title),
-                 track_artist = std::move(track_artist),
-                 track_album = std::move(track_album),
-                 newly_probed_lyrics = std::move(newly_probed_lyrics),
-                 lyrics = std::move(lyrics),
-                 cover_bytes = std::move(cover_bytes),
-                 art_url = std::move(art_url)]() {
-                    MainWindow* win = self.data();
-                    if (!win) return;
-                    if (gen != win->engine_.playbackGeneration()) return;
-
-                    if (!newly_probed_lyrics.empty()) {
-                        const auto names = win->store_.playlistNames();
-                        if (std::find(names.begin(), names.end(), target_pl) != names.end()) {
-                            auto& pl_tracks = win->store_.tracksMut(target_pl);
-                            for (auto& t : pl_tracks) {
-                                if (t.path == track_path && t.embedded_lyrics.empty()) {
-                                    t.embedded_lyrics = newly_probed_lyrics;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if (win->lyrics_view_) {
-                        win->lyrics_view_->setTrackVisuals(
-                            QString::fromStdString(track_title),
-                            QString::fromStdString(track_artist),
-                            QString::fromStdString(track_album),
-                            cover_bytes);
-                        win->lyrics_view_->setLyrics(lyrics);
-                        win->lyrics_view_->setPlaybackClock(
-                            win->engine_.position(), win->engine_.isPlaying());
-                    }
-
-                    if (win->mpris_ && !art_url.isEmpty()) {
-                        win->mpris_->updateMetadata(
-                            QString::fromStdString(track_title),
-                            QString::fromStdString(track_artist),
-                            QString::fromStdString(track_album),
-                            track_duration,
-                            index,
-                            art_url);
-                    }
-                },
-                Qt::QueuedConnection);
-        }));
-
+    loadTrackVisualsAsync(target_pl, index, track, gen, false);
     return true;
 }
 
 void MainWindow::togglePlayPause() {
+    if (phone_mirror_active_) {
+        const std::string target_pl = playing_playlist_;
+        const int target_idx = current_track_index_;
+        const double resume_pos = phone_mirror_pos_;
+        phone_mirror_active_ = false;
+        phone_mirror_playing_ = false;
+        consecutive_error_skips_ = 0;
+        const auto& list = store_.tracks(target_pl);
+        if (target_idx >= 0 && target_idx < static_cast<int>(list.size())) {
+            if (playTrackAtIndex(target_idx, target_pl, true, true) && resume_pos > 0.1) {
+                engine_.seek(resume_pos);
+                lbl_elapsed_->setText(QString::fromStdString(formatSeconds(resume_pos)));
+                const double dur = effectiveDuration();
+                if (dur > 0.0) {
+                    seek_slider_->setValue(static_cast<int>(
+                        std::llround(std::clamp(resume_pos / dur, 0.0, 1.0) * 1000.0)));
+                }
+                if (lyrics_view_) lyrics_view_->setPlaybackClock(resume_pos, engine_.isPlaying());
+            }
+            return;
+        }
+    }
     if (engine_.isPlaying()) {
         engine_.pause();
     } else if (engine_.isPaused()) {
-        phone_mirror_active_ = false;
-        phone_mirror_playing_ = false;
         engine_.play();
     } else {
         const auto& list = store_.tracks(playing_playlist_);
@@ -2823,10 +2777,13 @@ void MainWindow::changeEvent(QEvent* event) {
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (table_) table_->cancelHover();
     if (hover_card_) hover_card_->hideCard();
+    if (settings_save_timer_ && settings_save_timer_->isActive()) {
+        settings_save_timer_->stop();
+    }
     store_.save();
     saveAllSettings();
     if (remote_server_) {
-        remote_server_->stopQuickTunnel();
+        remote_server_->stopQuickTunnel(true);
         remote_server_->stop();
     }
     engine_.stop();

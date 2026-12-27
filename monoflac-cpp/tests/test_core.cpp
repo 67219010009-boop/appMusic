@@ -1066,6 +1066,10 @@ void testRemoteServerHelpersAndHttpApi() {
     fs::create_directories(tmp_dir);
     const std::string wav_path = pathToUtf8(tmp_dir / "tone.wav");
     writeTestWavFile(wav_path, 1, 44100);
+    {
+        std::ofstream lrc(utf8Path(pathToUtf8(tmp_dir / "tone.lrc")));
+        lrc << "[00:00.10]Async lyric line\n";
+    }
     std::ifstream wf(utf8Path(wav_path), std::ios::binary);
     std::string wav_bytes((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
     assert(wav_bytes.size() > 100);
@@ -1079,9 +1083,17 @@ void testRemoteServerHelpersAndHttpApi() {
     t.codec = "WAV";
     store.insertTracksAt("Default", 0, {t});
 
+    const std::string special_pl = "Late Night Jazz & 100% + Mix";
+    store.createPlaylist(special_pl);
+    TrackInfo t_special = t;
+    t_special.title = "Special Track";
+    store.insertTracksAt(special_pl, 0, {t_special});
+
     RemoteServer server(&store);
     server.setToken("SecretTok123");
     double volume_cb = 1.0;
+    bool play_track_called = false;
+    bool play_track_auto_play = true;
     bool sync_active_cb = false;
     std::string sync_pl_cb;
     int sync_idx_cb = -1;
@@ -1096,6 +1108,10 @@ void testRemoteServerHelpersAndHttpApi() {
         s.volume = volume_cb;
         s.track = t;
         return s;
+    };
+    cbs.play_track = [&](const std::string&, int, double, bool auto_play) {
+        play_track_called = true;
+        play_track_auto_play = auto_play;
     };
     cbs.set_volume = [&](double v) { volume_cb = v; };
     cbs.sync_phone_playback = [&](bool active, const std::string& pl, int idx, double pos, bool playing) {
@@ -1160,9 +1176,71 @@ void testRemoteServerHelpersAndHttpApi() {
     assert(std::abs(sync_pos_cb - 12.5) < 1e-3);
     assert(sync_playing_cb);
 
+    // 6. Special playlist name with spaces, &, %, + (both %20 and legacy + spaces)
+    QByteArray sp_pct = sendRawHttp(
+        port,
+        "GET /api/playlists/tracks?playlist=Late%20Night%20Jazz%20%26%20100%25%20%2B%20Mix HTTP/1.1\r\n"
+        "Host: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
+    assert(sp_pct.startsWith("HTTP/1.1 200 OK"));
+    assert(sp_pct.contains("Special Track"));
+
+    QByteArray sp_plus = sendRawHttp(
+        port,
+        "GET /api/playlists/tracks?playlist=Late+Night+Jazz+%26+100%25+%2B+Mix HTTP/1.1\r\n"
+        "Host: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
+    assert(sp_plus.startsWith("HTTP/1.1 200 OK"));
+    assert(sp_plus.contains("Special Track"));
+
+    // 7. Async /api/lyrics on special playlist name returns sibling .lrc content
+    QByteArray lrc_resp = sendRawHttp(
+        port,
+        "GET /api/lyrics?playlist=Late%20Night%20Jazz%20%26%20100%25%20%2B%20Mix&index=0 HTTP/1.1\r\n"
+        "Host: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
+    assert(lrc_resp.startsWith("HTTP/1.1 200 OK"));
+    assert(lrc_resp.contains("Async lyric line"));
+
+    // 8. POST /api/control/play forwards auto_play:false
+    const QByteArray play_body = "{\"playlist\":\"Default\",\"index\":0,\"position\":1.0,\"auto_play\":false}";
+    QByteArray play_resp = sendRawHttp(
+        port,
+        "POST /api/control/play HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer SecretTok123\r\nContent-Type: application/json\r\n"
+        "Content-Length: " + QByteArray::number(play_body.size()) + "\r\n\r\n" + play_body);
+    assert(play_resp.startsWith("HTTP/1.1 200 OK"));
+    assert(play_track_called);
+    assert(!play_track_auto_play);
+
+    // 9. Auth rate limiting: 10 bad tokens -> 401, 11th -> 429
+    for (int i = 0; i < 10; ++i) {
+        QByteArray bad = sendRawHttp(
+            port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer WRONG\r\n\r\n");
+        assert(bad.startsWith("HTTP/1.1 401 Unauthorized"));
+    }
+    QByteArray limited = sendRawHttp(
+        port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
+    assert(limited.startsWith("HTTP/1.1 429 Too Many Requests"));
+
     server.stop();
     fs::remove_all(tmp_dir);
     std::cout << "[PASS] testRemoteServerHelpersAndHttpApi\n";
+}
+
+void testScanPathsRecursivelyHandlesBrokenSymlink() {
+    namespace fs = std::filesystem;
+    fs::path tmp_dir = fs::temp_directory_path() / "monoflac_scan_symlink_test";
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    const std::string wav_path = pathToUtf8(tmp_dir / "valid.wav");
+    writeTestWavFile(wav_path, 1, 44100);
+    std::error_code ec;
+    fs::create_symlink(tmp_dir / "does_not_exist_target", tmp_dir / "broken_link.flac", ec);
+
+    auto files = scanPathsRecursively({pathToUtf8(tmp_dir)});
+    assert(files.size() == 1);
+    assert(files[0].find("valid.wav") != std::string::npos);
+
+    fs::remove_all(tmp_dir);
+    std::cout << "[PASS] testScanPathsRecursivelyHandlesBrokenSymlink\n";
 }
 
 }  // namespace
@@ -1186,6 +1264,7 @@ int main() {
     testAudioEngineTypedErrorsAndBackwardCompat();
     testQrCodeEncoding();
     testRemoteServerHelpersAndHttpApi();
+    testScanPathsRecursivelyHandlesBrokenSymlink();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;
 }

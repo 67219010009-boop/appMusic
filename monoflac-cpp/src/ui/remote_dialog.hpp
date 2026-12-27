@@ -32,7 +32,8 @@ class RemoteDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit RemoteDialog(RemoteServer* server, QWidget* parent = nullptr);
+    explicit RemoteDialog(RemoteServer* server, int initial_port = 8765, QWidget* parent = nullptr);
+    int configuredPort() const;
 
 signals:
     void settingsChanged();
@@ -43,6 +44,7 @@ private:
     void copyToClipboard(const QString& text, QPushButton* feedback_btn, const QString& orig_label);
 
     RemoteServer* server_ = nullptr;
+    int initial_port_ = 8765;
     QString lan_url_;
     QString ts_url_;
     QString pairing_uri_;

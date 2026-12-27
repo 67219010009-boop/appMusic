@@ -55,7 +55,7 @@ class HybridMediaPlayer(
         val hasTrack = st.displayedTrackIndex >= 0 && track.title.isNotBlank()
 
         val artBytes = if (hasTrack) {
-            engine.getCachedArtworkBytes(st.displayedPlaylist, st.displayedTrackIndex)
+            engine.getCachedArtworkBytes(st.displayedPlaylist, st.displayedTrackIndex, track)
         } else null
 
         val metaBuilder = MediaMetadata.Builder()
@@ -162,7 +162,12 @@ class HybridMediaPlayer(
     }
 
     override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
-        engine.cyclePlayMode()
+        val targetMode = when (repeatMode) {
+            Player.REPEAT_MODE_OFF -> 0
+            Player.REPEAT_MODE_ONE -> 2
+            else -> 1
+        }
+        engine.setPlayMode(targetMode)
         return Futures.immediateVoidFuture()
     }
 
