@@ -37,6 +37,7 @@
 #include <QStandardPaths>
 #include <QStyle>
 #include <QTextEdit>
+#include <QThread>
 #include <QThreadPool>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -150,6 +151,16 @@ void configureBarButton(QPushButton* btn, const char* variant = nullptr) {
     }
 }
 
+void setBarToggleActive(QPushButton* btn, bool active, IconId icon_id, int icon_size = 15) {
+    if (!btn) return;
+    btn->setProperty("active", active);
+    repolish(btn);
+    btn->setIcon(icons::icon(
+        icon_id,
+        active ? theme::accent() : theme::textSecondary(),
+        icon_size));
+}
+
 QString playModeToMprisLoop(int mode) {
     if (mode == 0) return QStringLiteral("None");
     if (mode == 2) return QStringLiteral("Track");
@@ -209,6 +220,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     engine_.setVolume(settings.volume);
     engine_.setOutputDevice(settings.output_device);
+    engine_.spatial().setEnabled(settings.spatial_enabled);
     engine_.equalizer().setPreamp(settings.eq_preamp);
     engine_.equalizer().setBands(settings.eq_bands);
     engine_.equalizer().setEnabled(settings.eq_enabled);
@@ -217,6 +229,7 @@ MainWindow::MainWindow(QWidget* parent)
     setupShortcuts();
 
     // Apply restored panel visibility, toggle states, and splitter geometry
+    updateSpatialToggleUi(settings.spatial_enabled);
     eq_panel_->setVisible(settings.eq_visible);
     updateEqToggleUi(settings.eq_visible);
     lyrics_view_->setVisible(settings.lyrics_visible);
@@ -533,6 +546,12 @@ void MainWindow::buildUi() {
     top_layout->addWidget(makeVDivider(top_bar));
 
     // Cluster 4: View Toggles & About/Shortcuts
+    btn_spatial_toggle_ = new QPushButton(QStringLiteral("Spatial"), top_bar);
+    configureBarButton(btn_spatial_toggle_);
+    btn_spatial_toggle_->setIconSize(QSize(15, 15));
+    connect(btn_spatial_toggle_, &QPushButton::clicked, this, &MainWindow::toggleSpatial);
+    top_layout->addWidget(btn_spatial_toggle_);
+
     btn_eq_toggle_ = new QPushButton(QStringLiteral("EQ"), top_bar);
     configureBarButton(btn_eq_toggle_);
     btn_eq_toggle_->setIconSize(QSize(15, 15));
@@ -597,6 +616,7 @@ void MainWindow::buildUi() {
     connect(btn_about_, &QPushButton::clicked, this, &MainWindow::showAboutDialog);
     top_layout->addWidget(btn_about_);
 
+    updateSpatialToggleUi(false);
     updateEqToggleUi(false);
     updateLyricsToggleUi(false);
     updateRemoteToggleUi(false);
@@ -697,7 +717,7 @@ void MainWindow::buildUi() {
     connect(btn_add_files, &QPushButton::clicked, this, [this]() {
         QStringList files = QFileDialog::getOpenFileNames(
             this, QStringLiteral("Add Audio Files"), QString(),
-            QStringLiteral("Audio Files (*.flac *.wav *.ogg *.oga *.mp3 *.m4a *.opus *.alac);;All Files (*)"));
+            QString::fromStdString(supportedAudioFileDialogFilter()));
         if (!files.isEmpty()) {
             std::vector<std::string> paths;
             for (const auto& f : files) paths.push_back(f.toStdString());
@@ -858,13 +878,15 @@ void MainWindow::buildUi() {
                             TrackInfo* updated_track = nullptr;
                             for (auto& t : tracks) {
                                 if (t.path == path) {
-                                    if (t.codec.empty()) t.codec = probed.codec;
+                                    const bool codec_was_empty = t.codec.empty();
+                                    if (codec_was_empty) t.codec = probed.codec;
                                     if (t.year.empty()) t.year = probed.year;
                                     if (t.file_size <= 0) t.file_size = probed.file_size;
                                     if (t.bitrate <= 0) t.bitrate = probed.bitrate;
                                     if (t.sample_rate <= 0) t.sample_rate = probed.sample_rate;
                                     if (t.bit_depth <= 0) t.bit_depth = probed.bit_depth;
                                     if (probed.channels > 0) t.channels = probed.channels;
+                                    if (codec_was_empty || probed.is_atmos) t.is_atmos = probed.is_atmos;
                                     if (t.duration <= 0.0) t.duration = probed.duration;
                                     if (t.album.empty() || t.album == "Unknown Album") t.album = probed.album;
                                     if (!updated_track) updated_track = &t;
@@ -1122,6 +1144,7 @@ void MainWindow::setupShortcuts() {
         if (row >= 0 && row + 1 < table_->rowCount()) moveTrackInActivePlaylist(row, row + 1);
     });
     bind(QKeySequence(Qt::Key_Delete), [this]() { removeSelectedTrack(); });
+    bind(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), [this]() { toggleSpatial(); });
     bind(QKeySequence(Qt::CTRL | Qt::Key_B), [this]() { toggleDragSelectMode(); });
     bind(QKeySequence::SelectAll, [this]() { selectAllTracks(); });
     bind(QKeySequence::Copy, [this]() { copySelectedTracksToClipboard(); });
@@ -1361,34 +1384,32 @@ void MainWindow::updateVolumeUi(int vol_pct) {
     }
 }
 
+void MainWindow::updateSpatialToggleUi(bool enabled) {
+    setBarToggleActive(btn_spatial_toggle_, enabled, IconId::Spatial, 15);
+    if (!btn_spatial_toggle_) return;
+    btn_spatial_toggle_->setToolTip(enabled
+        ? QStringLiteral("Spatial 3D: ON (Ctrl+Shift+S)\nBinaural virtual surround & headphone soundstage")
+        : QStringLiteral("Spatial 3D: OFF (Ctrl+Shift+S)\nClick to enable virtual surround / soundstage"));
+}
+
+void MainWindow::toggleSpatial() {
+    const bool next = !engine_.spatial().isEnabled();
+    engine_.spatial().setEnabled(next);
+    updateSpatialToggleUi(next);
+    saveAllSettings();
+}
+
 void MainWindow::updateEqToggleUi(bool visible) {
-    if (!btn_eq_toggle_) return;
-    btn_eq_toggle_->setProperty("active", visible);
-    repolish(btn_eq_toggle_);
-    btn_eq_toggle_->setIcon(icons::icon(
-        IconId::Equalizer,
-        visible ? theme::accent() : theme::textSecondary(),
-        15));
+    setBarToggleActive(btn_eq_toggle_, visible, IconId::Equalizer, 15);
 }
 
 void MainWindow::updateLyricsToggleUi(bool visible) {
-    if (!btn_lrc_toggle_) return;
-    btn_lrc_toggle_->setProperty("active", visible);
-    repolish(btn_lrc_toggle_);
-    btn_lrc_toggle_->setIcon(icons::icon(
-        IconId::Lyrics,
-        visible ? theme::accent() : theme::textSecondary(),
-        15));
+    setBarToggleActive(btn_lrc_toggle_, visible, IconId::Lyrics, 15);
 }
 
 void MainWindow::updateRemoteToggleUi(bool running) {
+    setBarToggleActive(btn_remote_, running, IconId::Remote, 15);
     if (!btn_remote_) return;
-    btn_remote_->setProperty("active", running);
-    repolish(btn_remote_);
-    btn_remote_->setIcon(icons::icon(
-        IconId::Remote,
-        running ? theme::accent() : theme::textSecondary(),
-        15));
     btn_remote_->setToolTip(running
         ? QStringLiteral("Phone Remote: Running (port %1)\nClick to show QR Code, Tailscale & Tunnel").arg(remote_server_ ? remote_server_->port() : 0)
         : QStringLiteral("Phone Remote & Streaming (LAN / Tailscale / Cloudflare Tunnel)"));
@@ -1434,6 +1455,7 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         snap.shuffle = shuffle_mode_;
         EqState eq = engine_.equalizer().getState();
         snap.eq_enabled = eq.enabled;
+        snap.spatial_enabled = engine_.spatial().isEnabled();
         snap.eq_preset = eq_panel_ ? eq_panel_->presetName() : "Flat";
         snap.pc_muted = (vol_slider_ && vol_slider_->value() == 0);
         snap.output_label = output_label_;
@@ -1510,6 +1532,24 @@ void MainWindow::setupRemoteServer(const AppSettings& settings) {
         }
         if (eq_panel_) eq_panel_->setState(en, eq.preamp_db, eq.bands, chosen);
         saveAllSettings();
+    };
+    cbs.set_spatial = [this](bool en) {
+        engine_.spatial().setEnabled(en);
+        if (QThread::currentThread() == thread()) {
+            updateSpatialToggleUi(en);
+            saveAllSettings();
+        } else {
+            QPointer<MainWindow> self(this);
+            auto state = async_state_;
+            std::lock_guard<std::mutex> lock(state->invoke_mutex);
+            if (!state->target) return;
+            QMetaObject::invokeMethod(state->target, [self, en]() {
+                MainWindow* win = self.data();
+                if (!win) return;
+                win->updateSpatialToggleUi(en);
+                win->saveAllSettings();
+            }, Qt::QueuedConnection);
+        }
     };
     cbs.set_muted = [this](bool muted) {
         if (muted && vol_slider_->value() > 0) {
@@ -1731,21 +1771,15 @@ void MainWindow::updatePlayModeUi() {
         btn_play_mode_->setText(QStringLiteral("1"));
         btn_play_mode_->setToolTip(QStringLiteral("Repeat: Single Track (click to cycle)"));
     }
-    btn_play_mode_->setProperty("active", active);
-    repolish(btn_play_mode_);
-    btn_play_mode_->setIcon(icons::icon(
+    setBarToggleActive(
+        btn_play_mode_,
+        active,
         play_mode_ == 2 ? IconId::RepeatOne : IconId::Repeat,
-        active ? theme::accent() : theme::textSecondary(),
-        14));
+        14);
 }
 
 void MainWindow::updateShuffleUi() {
-    btn_shuffle_->setProperty("active", shuffle_mode_);
-    repolish(btn_shuffle_);
-    btn_shuffle_->setIcon(icons::icon(
-        IconId::Shuffle,
-        shuffle_mode_ ? theme::accent() : theme::textSecondary(),
-        14));
+    setBarToggleActive(btn_shuffle_, shuffle_mode_, IconId::Shuffle, 14);
 }
 
 void MainWindow::toggleDragSelectMode() {
@@ -1758,12 +1792,7 @@ void MainWindow::toggleDragSelectMode() {
 
 void MainWindow::updateDragSelectUi() {
     if (!btn_drag_select_) return;
-    btn_drag_select_->setProperty("active", drag_select_mode_);
-    repolish(btn_drag_select_);
-    btn_drag_select_->setIcon(icons::icon(
-        IconId::BoxSelect,
-        drag_select_mode_ ? theme::accent() : theme::textSecondary(),
-        14));
+    setBarToggleActive(btn_drag_select_, drag_select_mode_, IconId::BoxSelect, 14);
     btn_drag_select_->setToolTip(
         drag_select_mode_
             ? QStringLiteral("Drag-Select Mode: ON (Ctrl+B)\nDrag across rows to select multiple tracks")
@@ -1819,6 +1848,7 @@ void MainWindow::saveAllSettings() {
     s.volume = engine_.volume();
     EqState eq = engine_.equalizer().getState();
     s.eq_enabled = eq.enabled;
+    s.spatial_enabled = engine_.spatial().isEnabled();
     s.eq_preamp = eq.preamp_db;
     s.eq_bands = eq.bands;
     s.eq_preset = eq_panel_ ? eq_panel_->presetName() : "Flat";
@@ -2112,6 +2142,7 @@ void MainWindow::showAboutDialog() {
         {"Left / Right", "Seek backward / forward 5s"},
         {"Alt + Up / Down", "Reorder selected track"},
         {"Enter", "Play selected track"},
+        {"Ctrl + Shift + S", "Toggle 3D spatial audio"},
         {"Ctrl + B", "Toggle drag-select mode"},
         {"Ctrl + A", "Select all tracks"},
         {"Ctrl + C", "Copy selected tracks to clipboard"},

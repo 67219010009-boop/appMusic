@@ -27,6 +27,7 @@ MOC_SRCS := $(patsubst src/%.hpp,$(BUILD_DIR)/moc_%.cpp,$(MOC_HEADERS))
 SRCS := \
 	src/main.cpp \
 	src/core/equalizer.cpp \
+	src/core/spatial_dsp.cpp \
 	src/core/lrc_parser.cpp \
 	src/core/metadata.cpp \
 	src/core/playlist_store.cpp \
@@ -64,7 +65,7 @@ $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.cpp
 test: $(TEST_TARGET)
 	./$(TEST_TARGET)
 
-$(TEST_TARGET): tests/test_core.cpp src/core/equalizer.cpp src/core/lrc_parser.cpp src/core/metadata.cpp src/core/playlist_store.cpp src/core/audio_engine.cpp src/core/remote_server.cpp $(BUILD_DIR)/moc_core/remote_server.cpp
+$(TEST_TARGET): tests/test_core.cpp src/core/equalizer.cpp src/core/spatial_dsp.cpp src/core/lrc_parser.cpp src/core/metadata.cpp src/core/playlist_store.cpp src/core/audio_engine.cpp src/core/remote_server.cpp $(BUILD_DIR)/moc_core/remote_server.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -fPIC -Isrc $(shell pkg-config --cflags $(CORE_PKGS)) $^ -o $@ $(shell pkg-config --libs $(CORE_PKGS)) -lpthread
 
@@ -84,7 +85,7 @@ install: $(TARGET)
 		'Icon=monoflac' \
 		'Categories=AudioVideo;Audio;Player;' \
 		'Keywords=music;audio;flac;player;eq;lossless;' \
-		'MimeType=audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/ogg;audio/mpeg;audio/mp4;audio/opus;' \
+		'MimeType=audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/ogg;audio/mpeg;audio/mp4;audio/aac;audio/opus;audio/ac3;audio/eac3;audio/x-matroska;' \
 		'Terminal=false' \
 		'StartupNotify=true' \
 		'StartupWMClass=monoflac' \

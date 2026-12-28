@@ -24,6 +24,7 @@
 #include "core/qr_code.hpp"
 #include "core/remote_server.hpp"
 #include "core/shuffle_queue.hpp"
+#include "core/spatial_dsp.hpp"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -347,8 +348,67 @@ void testMetadataFormatSpec() {
 
     assert(formatChannelLayout(1) == "Mono");
     assert(formatChannelLayout(2) == "Stereo");
+    assert(formatChannelLayout(3) == "2.1");
+    assert(formatChannelLayout(4) == "Quad");
+    assert(formatChannelLayout(5) == "5.0");
     assert(formatChannelLayout(6) == "5.1");
-    assert(formatChannelLayout(4) == "4 ch");
+    assert(formatChannelLayout(7) == "6.1");
+    assert(formatChannelLayout(8) == "7.1");
+    assert(formatChannelLayout(10) == "7.1.2");
+    assert(formatChannelLayout(12) == "7.1.4");
+    assert(formatChannelLayout(14) == "14 ch");
+
+    // 1ch non-Atmos stays identical
+    TrackInfo mono = t;
+    mono.channels = 1;
+    assert(mono.formatSpec() == spec);
+
+    // >2ch non-Atmos displays surround layout cleanly
+    TrackInfo surr = t;
+    surr.channels = 6;
+    surr.is_atmos = false;
+    std::string surr_spec = surr.formatSpec();
+    assert(surr_spec.find("5.1") != std::string::npos);
+    assert(surr_spec.find("Dolby Atmos") == std::string::npos);
+
+    // Dolby Atmos formats cleanly with no duplicate ATMOS text
+    TrackInfo atmos;
+    atmos.path = "/tmp/song.eac3";
+    atmos.sample_rate = 48000;
+    atmos.bitrate = 768000;
+    atmos.channels = 6;
+    atmos.codec = "E-AC3";
+    atmos.is_atmos = true;
+    std::string atmos_spec = atmos.formatSpec();
+    assert(atmos_spec == "Dolby Atmos (48.0 kHz • 768 kbps • 5.1)");
+
+    // Atmos with empty numeric metadata uses codec label cleanly without duplicate ATMOS
+    TrackInfo atmos_min;
+    atmos_min.path = "/tmp/song.thd";
+    atmos_min.channels = 0;
+    atmos_min.codec = "TrueHD";
+    atmos_min.is_atmos = true;
+    assert(atmos_min.formatSpec() == "Dolby Atmos (TrueHD)");
+
+    // Single-source-of-truth supportedAudioExtensions() & Qt file dialog filter
+    const auto& exts = supportedAudioExtensions();
+    auto hasExt = [&](const char* e) {
+        return std::find(exts.begin(), exts.end(), e) != exts.end();
+    };
+    for (const char* req : {".flac", ".wav", ".mp3", ".mp4", ".aac", ".ac3", ".ec3", ".eac3", ".mka", ".thd", ".mlp"}) {
+        assert(hasExt(req));
+    }
+    const std::string filter = supportedAudioFileDialogFilter();
+    assert(filter.find("Audio Files (") == 0);
+    assert(filter.find("*.flac") != std::string::npos);
+    assert(filter.find("*.eac3") != std::string::npos);
+    assert(filter.find("*.thd") != std::string::npos);
+    assert(filter.find(";;All Files (*)") != std::string::npos);
+    assert(isSupportedAudioFile("/music/movie_mix.EAC3"));
+    assert(isSupportedAudioFile("/music/album.thd"));
+    assert(isSupportedAudioFile("/music/track.mka"));
+    assert(!isSupportedAudioFile("/music/notes.txt"));
+
     std::cout << "[PASS] testMetadataFormatSpec\n";
 }
 
@@ -1094,6 +1154,7 @@ void testRemoteServerHelpersAndHttpApi() {
     double volume_cb = 1.0;
     bool play_track_called = false;
     bool play_track_auto_play = true;
+    bool spatial_cb = false;
     bool sync_active_cb = false;
     std::string sync_pl_cb;
     int sync_idx_cb = -1;
@@ -1106,7 +1167,9 @@ void testRemoteServerHelpersAndHttpApi() {
         s.playlist = "Default";
         s.track_index = 0;
         s.volume = volume_cb;
+        s.spatial_enabled = spatial_cb;
         s.track = t;
+        s.track.is_atmos = true;
         return s;
     };
     cbs.play_track = [&](const std::string&, int, double, bool auto_play) {
@@ -1114,6 +1177,7 @@ void testRemoteServerHelpersAndHttpApi() {
         play_track_auto_play = auto_play;
     };
     cbs.set_volume = [&](double v) { volume_cb = v; };
+    cbs.set_spatial = [&](bool en) { spatial_cb = en; };
     cbs.sync_phone_playback = [&](bool active, const std::string& pl, int idx, double pos, bool playing) {
         sync_active_cb = active;
         sync_pl_cb = pl;
@@ -1139,6 +1203,19 @@ void testRemoteServerHelpersAndHttpApi() {
         port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer SecretTok123\r\n\r\n");
     assert(state.startsWith("HTTP/1.1 200 OK"));
     assert(state.contains("Remote Tone"));
+    assert(state.contains("\"spatial_enabled\":false"));
+    assert(state.contains("\"is_atmos\":true"));
+
+    // 2b. POST /api/control/spatial toggles spatial callback & reflects in JSON
+    const QByteArray spatial_body = "{\"enabled\":true}";
+    QByteArray spatial_resp = sendRawHttp(
+        port,
+        "POST /api/control/spatial HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer SecretTok123\r\nContent-Type: application/json\r\n"
+        "Content-Length: " + QByteArray::number(spatial_body.size()) + "\r\n\r\n" + spatial_body);
+    assert(spatial_resp.startsWith("HTTP/1.1 200 OK"));
+    assert(spatial_cb);
+    assert(spatial_resp.contains("\"spatial_enabled\":true"));
 
     // 3. /api/stream Range: bytes=0-63 -> 206 Partial Content matching exact WAV header bytes
     QByteArray partial = sendRawHttp(
@@ -1287,6 +1364,334 @@ void testShuffleCycleDoneAndCorruptPlaylistBackup() {
     std::cout << "[PASS] testShuffleCycleDoneAndCorruptPlaylistBackup\n";
 }
 
+std::string writeMultiChannelTestWavFile(
+    const std::string& path, int duration_sec, int sample_rate, uint16_t channels) {
+    const uint16_t bits = 16;
+    const uint32_t num_frames = static_cast<uint32_t>(duration_sec * sample_rate);
+    const uint32_t data_bytes = num_frames * channels * (bits / 8);
+    const uint32_t chunk_size = 36 + data_bytes;
+    const uint32_t byte_rate = sample_rate * channels * (bits / 8);
+    const uint16_t block_align = channels * (bits / 8);
+
+    std::ofstream f(utf8Path(path), std::ios::binary);
+    auto w16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
+    auto w32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+
+    f.write("RIFF", 4);
+    w32(chunk_size);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    w32(16);
+    w16(1);  // PCM
+    w16(channels);
+    w32(static_cast<uint32_t>(sample_rate));
+    w32(byte_rate);
+    w16(block_align);
+    w16(bits);
+    f.write("data", 4);
+    w32(data_bytes);
+
+    std::vector<int16_t> block(1024 * channels, 0);
+    uint32_t written = 0;
+    while (written < num_frames) {
+        uint32_t chunk = std::min<uint32_t>(1024, num_frames - written);
+        for (uint32_t i = 0; i < chunk; ++i) {
+            double t = static_cast<double>(written + i) / sample_rate;
+            int16_t fl = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 440.0 * t) * 7000.0);
+            int16_t fr = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 660.0 * t) * 5000.0);
+            int16_t lfe = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 60.0 * t) * 4000.0);
+            for (uint16_t c = 0; c < channels; ++c) {
+                int16_t v = 0;
+                if (c == 0) v = fl;
+                else if (c == 1) v = fr;
+                else if (c == 3 && channels >= 6) v = lfe;
+                else v = static_cast<int16_t>(fl / 4);
+                block[i * channels + c] = v;
+            }
+        }
+        f.write(reinterpret_cast<const char*>(block.data()), chunk * channels * 2);
+        written += chunk;
+    }
+    return path;
+}
+
+void testSpatialDspBypassCrossfeedAndSurround() {
+    constexpr int sr = 48000;
+    constexpr int n = 2048;
+
+    // 1. 2.0 stereo bit-perfect bypass (OFF) and 1ch exact L=R copy
+    {
+        SpatialDSP dsp;
+        assert(dsp.isBypass(2, 2));
+        assert(dsp.isBypass(1, 2));
+        assert(!dsp.isBypass(6, 2));
+
+        std::vector<float> stereo(n * 2);
+        for (int i = 0; i < n; ++i) {
+            stereo[2 * i] = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+            stereo[2 * i + 1] = 0.25f * std::sin(2.0f * 3.14159265f * 880.0f * i / sr);
+        }
+        // Verify true bit-perfect bypass including peaks > 0.95f and sub-denormal values
+        stereo[0] = 1.0f;
+        stereo[1] = 1e-25f;
+        auto orig = stereo;
+        dsp.processToStereo(stereo.data(), 2, stereo.data(), n, sr);
+        assert(stereo == orig);
+        std::vector<float> out_copy(n * 2, 0.0f);
+        dsp.processToStereo(stereo.data(), 2, out_copy.data(), n, sr);
+        assert(out_copy == orig);
+
+        std::vector<float> mono(n);
+        std::vector<float> out_lr(n * 2);
+        for (int i = 0; i < n; ++i) mono[i] = 0.3f * std::sin(2.0f * 3.14159265f * 500.0f * i / sr);
+        mono[0] = 1.0f;
+        mono[1] = 1e-25f;
+        dsp.processToStereo(mono.data(), 1, out_lr.data(), n, sr);
+        for (int i = 0; i < n; ++i) {
+            assert(out_lr[2 * i] == mono[i]);
+            assert(out_lr[2 * i + 1] == mono[i]);
+        }
+    }
+
+    // 2. 2.0 stereo crossfeed/soundstage (ON) alters hard-panned L signal into gentle R bleed
+    {
+        SpatialDSP dsp;
+        dsp.setEnabled(true);
+        assert(!dsp.isBypass(2, 2));
+        std::vector<float> stereo(n * 2, 0.0f);
+        for (int i = 0; i < n; ++i) {
+            stereo[2 * i] = 0.5f * std::sin(2.0f * 3.14159265f * 300.0f * i / sr);
+        }
+        dsp.processToStereo(stereo.data(), 2, stereo.data(), n, sr);
+        double energy_l = 0.0, energy_r = 0.0;
+        for (int i = 512; i < n; ++i) {
+            energy_l += stereo[2 * i] * stereo[2 * i];
+            energy_r += stereo[2 * i + 1] * stereo[2 * i + 1];
+        }
+        assert(energy_l > energy_r * 4.0);
+        assert(energy_r > 1.0);  // Genuine crossfeed bleed present
+    }
+
+    // 3. 5.1 binaural ITD & ILD localization + BS.775 fold-down (OFF)
+    auto measureRmsLR = [](const std::vector<float>& st, int start, int end) {
+        double sl = 0.0, sr_e = 0.0;
+        for (int i = start; i < end; ++i) {
+            sl += st[2 * i] * st[2 * i];
+            sr_e += st[2 * i + 1] * st[2 * i + 1];
+        }
+        return std::pair<double, double>{std::sqrt(sl), std::sqrt(sr_e)};
+    };
+    auto findFirstPeakSample = [](const std::vector<float>& st, int ch) {
+        int best = -1;
+        float best_val = 0.0f;
+        for (size_t i = 0; i < st.size() / 2; ++i) {
+            float v = std::fabs(st[2 * i + ch]);
+            if (v > best_val) {
+                best_val = v;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    };
+
+    {
+        SpatialDSP dsp;
+        // 5.1 impulse on FL (ch 0) with Spatial ON -> Left arrives earlier & louder than Right
+        dsp.setEnabled(true);
+        std::vector<float> in51(n * 6, 0.0f);
+        in51[10 * 6 + 0] = 0.9f;
+        std::vector<float> out51(n * 2, 0.0f);
+        dsp.processToStereo(in51.data(), 6, out51.data(), n, sr);
+        int peak_l = findFirstPeakSample(out51, 0);
+        int peak_r = findFirstPeakSample(out51, 1);
+        auto [rms_l, rms_r] = measureRmsLR(out51, 0, 256);
+        assert(peak_l >= 0 && peak_r > peak_l);  // ITD: ipsilateral arrives first
+        assert(rms_l > rms_r * 1.4);             // ILD: ipsilateral louder
+
+        // 5.1 OFF (BS.775 fold-down): FL produces zero right bleed; FC produces equal L/R
+        dsp.resetState();
+        dsp.setEnabled(false);
+        std::fill(in51.begin(), in51.end(), 0.0f);
+        in51[10 * 6 + 0] = 0.8f;
+        dsp.processToStereo(in51.data(), 6, out51.data(), n, sr);
+        auto [fl_l, fl_r] = measureRmsLR(out51, 0, n);
+        assert(fl_l > 0.4f && fl_r < 1e-6);
+
+        dsp.resetState();
+        std::fill(in51.begin(), in51.end(), 0.0f);
+        for (int i = 0; i < n; ++i) in51[i * 6 + 2] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+        dsp.processToStereo(in51.data(), 6, out51.data(), n, sr);
+        for (int i = 0; i < n; ++i) {
+            assert(std::fabs(out51[2 * i] - out51[2 * i + 1]) < 1e-6f);
+        }
+
+        // LFE low-pass: 50 Hz passes much stronger than 2 kHz, balanced L==R
+        dsp.resetState();
+        dsp.setEnabled(true);
+        std::fill(in51.begin(), in51.end(), 0.0f);
+        for (int i = 0; i < n; ++i) in51[i * 6 + 3] = 0.6f * std::sin(2.0f * 3.14159265f * 50.0f * i / sr);
+        dsp.processToStereo(in51.data(), 6, out51.data(), n, sr);
+        auto [lfe_lo_l, lfe_lo_r] = measureRmsLR(out51, 512, n);
+        assert(std::fabs(lfe_lo_l - lfe_lo_r) < 1e-5);
+
+        dsp.resetState();
+        std::fill(in51.begin(), in51.end(), 0.0f);
+        for (int i = 0; i < n; ++i) in51[i * 6 + 3] = 0.6f * std::sin(2.0f * 3.14159265f * 2000.0f * i / sr);
+        dsp.processToStereo(in51.data(), 6, out51.data(), n, sr);
+        auto [lfe_hi_l, lfe_hi_r] = measureRmsLR(out51, 512, n);
+        assert(lfe_lo_l > lfe_hi_l * 6.0);
+    }
+
+    // 4. 7.1 (SR side right) & 12ch (Atmos 7.1.4) + 14ch safe fallback
+    {
+        SpatialDSP dsp;
+        dsp.setEnabled(true);
+        std::vector<float> in71(n * 8, 0.0f);
+        in71[20 * 8 + 7] = 0.9f;  // SR
+        std::vector<float> out(n * 2, 0.0f);
+        dsp.processToStereo(in71.data(), 8, out.data(), n, sr);
+        assert(findFirstPeakSample(out, 1) < findFirstPeakSample(out, 0));
+
+        dsp.resetState();
+        std::vector<float> in12(n * 12, 0.0f);
+        in12[20 * 12 + 8] = 0.8f;  // TFL (height top front left)
+        dsp.processToStereo(in12.data(), 12, out.data(), n, sr);
+        auto [tfl_l, tfl_r] = measureRmsLR(out, 0, 512);
+        assert(tfl_l > tfl_r * 1.3);
+
+        // 6.1 Back Center (BC, ch 4, 180 deg) must be centered (L == R) with kInvSqrt2 center gain (not +3 dB)
+        dsp.resetState();
+        std::vector<float> in61(n * 7, 0.0f);
+        for (int i = 0; i < n; ++i) in61[i * 7 + 4] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+        dsp.processToStereo(in61.data(), 7, out.data(), n, sr);
+        for (int i = 0; i < n; ++i) {
+            assert(std::fabs(out[2 * i] - out[2 * i + 1]) < 1e-5f);
+        }
+        // Rear BC (kInvSqrt2 * 0.90) should be quieter than FL/FR ipsi gain; compare RMS against FC (ch 2)
+        auto [bc_l, bc_r] = measureRmsLR(out, 512, n);
+        dsp.resetState();
+        std::fill(in61.begin(), in61.end(), 0.0f);
+        for (int i = 0; i < n; ++i) in61[i * 7 + 2] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+        dsp.processToStereo(in61.data(), 7, out.data(), n, sr);
+        auto [fc_l, fc_r] = measureRmsLR(out, 512, n);
+        assert(bc_l > 0.1 && bc_l < fc_l);
+
+        // >12ch (14ch) must not crash or produce NaN
+        dsp.resetState();
+        std::vector<float> in14(256 * 14, 0.1f);
+        std::vector<float> out14(256 * 2, 0.0f);
+        dsp.processToStereo(in14.data(), 14, out14.data(), 256, sr);
+        for (float v : out14) assert(std::isfinite(v));
+    }
+
+    // 5. Click-free toggle crossfade (OFF->ON and ON->OFF) + NaN/Inf/soft-clip limiter
+    {
+        SpatialDSP dsp;
+        std::vector<float> b1(n * 2), b2(n * 2), b3(n * 2);
+        for (int i = 0; i < n; ++i) {
+            float s = 0.35f * std::sin(2.0f * 3.14159265f * 220.0f * i / sr);
+            b1[2 * i] = s; b1[2 * i + 1] = -s;
+            float s2 = 0.35f * std::sin(2.0f * 3.14159265f * 220.0f * (n + i) / sr);
+            b2[2 * i] = s2; b2[2 * i + 1] = -s2;
+            float s3 = 0.35f * std::sin(2.0f * 3.14159265f * 220.0f * (2 * n + i) / sr);
+            b3[2 * i] = s3; b3[2 * i + 1] = -s3;
+        }
+        dsp.processToStereo(b1.data(), 2, b1.data(), n, sr);
+        const float last_off = b1[(n - 1) * 2];
+        dsp.setEnabled(true);
+        dsp.processToStereo(b2.data(), 2, b2.data(), n, sr);
+        assert(std::fabs(b2[0] - last_off) < 0.05f);
+
+        const float last_on = b2[(n - 1) * 2];
+        assert(dsp.needsStereoProcessing());
+        dsp.setEnabled(false);
+        assert(dsp.isTransitioning());
+        assert(dsp.needsStereoProcessing());
+        dsp.processToStereo(b3.data(), 2, b3.data(), n, sr);
+        assert(std::fabs(b3[0] - last_on) < 0.05f);
+        assert(!dsp.isTransitioning());
+        assert(!dsp.needsStereoProcessing());
+
+        // NaN / Inf / denormal / soft-clip (>0.95f)
+        dsp.setEnabled(true);
+        std::vector<float> bad = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            1e-30f,
+            3.5f,
+            -4.0f
+        };
+        std::vector<float> bad_out(bad.size(), 0.0f);
+        dsp.processToStereo(bad.data(), 2, bad_out.data(), 3, sr);
+        for (float v : bad_out) {
+            assert(std::isfinite(v));
+            assert(v >= -1.0f && v <= 1.0f);
+        }
+    }
+
+    std::cout << "[PASS] testSpatialDspBypassCrossfeedAndSurround\n";
+}
+
+void testAudioEngineMultichannelPlaybackAndPersistence() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "monoflac_multich_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // 1. Persistence of spatial_enabled and is_atmos
+    {
+        PlaylistStore store(pathToUtf8(dir));
+        AppSettings s;
+        s.spatial_enabled = true;
+        store.saveSettings(s);
+        assert(store.loadSettings().spatial_enabled == true);
+
+        TrackInfo t;
+        t.path = "/tmp/atmos.eac3";
+        t.title = "Atmos Track";
+        t.channels = 6;
+        t.is_atmos = true;
+        store.insertTracksAt("Default", 0, {t});
+        store.save();
+    }
+    {
+        PlaylistStore store2(pathToUtf8(dir));
+        assert(store2.tracks("Default").size() == 1);
+        assert(store2.tracks("Default")[0].is_atmos == true);
+        assert(store2.tracks("Default")[0].channels == 6);
+        assert(store2.loadSettings().spatial_enabled == true);
+    }
+
+    // 2. Real 6ch WAV playback, spatial toggle, and seek on null sink
+    const std::string wav6 = pathToUtf8(dir / "surround_51.wav");
+    writeMultiChannelTestWavFile(wav6, 3, 48000, 6);
+
+    AudioEngine engine;
+    engine.setOutputDevice("null");
+    engine.spatial().setEnabled(false);
+    assert(engine.load(wav6, true, 0.0));
+    for (int i = 0; i < 40 && engine.duration() <= 0.0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    assert(engine.isPlaying());
+    assert(engine.duration() > 2.5 && engine.duration() < 3.5);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    engine.spatial().setEnabled(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    engine.seek(1.5);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    assert(engine.position() >= 1.3 && engine.position() <= 2.3);
+    engine.spatial().setEnabled(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    engine.stop();
+    assert(engine.state() == PlaybackState::Stopped);
+
+    fs::remove_all(dir);
+    std::cout << "[PASS] testAudioEngineMultichannelPlaybackAndPersistence\n";
+}
+
 void testScanPathsRecursivelyHandlesBrokenSymlink() {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / "monoflac_scan_symlink_test";
@@ -1328,6 +1733,8 @@ int main() {
     testRemoteServerHelpersAndHttpApi();
     testScanPathsRecursivelyHandlesBrokenSymlink();
     testShuffleCycleDoneAndCorruptPlaylistBackup();
+    testSpatialDspBypassCrossfeedAndSurround();
+    testAudioEngineMultichannelPlaybackAndPersistence();
     std::cout << "ALL C++ CORE TESTS PASSED!\n";
     return 0;
 }

@@ -68,10 +68,19 @@ data class TrackSummary(
     val bitDepth: Int = 0,
     val channels: Int = 2,
     val duration: Double = 0.0,
-    val spec: String = ""
+    val spec: String = "",
+    val isAtmos: Boolean = false
 ) {
     val cacheTag: String
         get() = "${title}_${artist}_${duration.toInt()}".hashCode().toUInt().toString(16)
+
+    val displaySpec: String
+        get() {
+            val base = spec.trim()
+            if (!isAtmos) return base
+            if (base.contains("ATMOS", ignoreCase = true)) return base
+            return if (base.isEmpty()) "DOLBY ATMOS" else "$base • ATMOS"
+        }
 }
 
 @Immutable
@@ -86,6 +95,7 @@ data class PlayerState(
     val shuffle: Boolean = false,
     val eqEnabled: Boolean = false,
     val eqPreset: String = "Flat",
+    val spatialEnabled: Boolean = false,
     val pcMuted: Boolean = false,
     val outputLabel: String = "Auto",
     val playlistRevision: Long = 0L,
@@ -104,13 +114,15 @@ data class PlayerState(
             shuffle == other.shuffle &&
             eqEnabled == other.eqEnabled &&
             eqPreset == other.eqPreset &&
+            spatialEnabled == other.spatialEnabled &&
             pcMuted == other.pcMuted &&
             outputLabel == other.outputLabel &&
             playlistRevision == other.playlistRevision &&
             track.title == other.track.title &&
             track.artist == other.track.artist &&
             track.album == other.track.album &&
-            track.spec == other.track.spec
+            track.spec == other.track.spec &&
+            track.isAtmos == other.track.isAtmos
 }
 
 @Immutable

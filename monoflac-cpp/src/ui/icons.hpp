@@ -53,7 +53,8 @@ enum class IconId {
     Expand,
     Collapse,
     BoxSelect,
-    Remote
+    Remote,
+    Spatial
 };
 
 namespace icons {
@@ -466,6 +467,16 @@ inline void paint(QPainter* painter, const QRectF& rect, IconId id, const QColor
             painter->drawLine(QPointF(8.0, 16.5), QPointF(10.0, 16.5));
             painter->drawArc(QRectF(12.2, 8.5, 5.6, 5.6), -45 * 16, 90 * 16);
             painter->drawArc(QRectF(12.2, 5.5, 9.6, 11.6), -45 * 16, 90 * 16);
+            break;
+        }
+        case IconId::Spatial: {
+            // Centered headphones with symmetrical 3D spatial soundwave arcs
+            painter->drawArc(QRectF(6.5, 5.6, 11.0, 11.4), 0, 180 * 16);
+            painter->drawRoundedRect(QRectF(6.0, 11.3, 2.8, 5.8), 1.3, 1.3);
+            painter->drawRoundedRect(QRectF(15.2, 11.3, 2.8, 5.8), 1.3, 1.3);
+            painter->drawArc(QRectF(2.0, 9.2, 5.0, 10.0), 125 * 16, 110 * 16);
+            painter->drawArc(QRectF(17.0, 9.2, 5.0, 10.0), -55 * 16, 110 * 16);
+            painter->drawArc(QRectF(5.5, 2.6, 13.0, 8.0), 40 * 16, 100 * 16);
             break;
         }
     }

@@ -27,6 +27,7 @@ struct RemotePlaybackSnapshot {
     int play_mode = 1;
     bool shuffle = false;
     bool eq_enabled = false;
+    bool spatial_enabled = false;
     std::string eq_preset = "Flat";
     bool pc_muted = false;
     std::string output_label = "Auto";
@@ -47,6 +48,7 @@ struct RemoteCallbacks {
     std::function<void(double volume)> set_volume;
     std::function<void(int play_mode, bool shuffle)> set_mode;
     std::function<void(bool enabled, const std::string& preset)> set_eq;
+    std::function<void(bool enabled)> set_spatial;
     std::function<void(bool muted)> set_muted;
     std::function<void(bool active, const std::string& playlist, int index, double position_sec, bool playing)> sync_phone_playback;
 };

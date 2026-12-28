@@ -337,10 +337,11 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (track.spec.isNotBlank()) {
+        val specText = track.displaySpec
+        if (specText.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(
-                track.spec,
+                specText,
                 color = MonoColors.Accent,
                 fontSize = 11.sp,
                 modifier = Modifier
@@ -362,6 +363,34 @@ private fun NowPlayingTab(state: RemoteUiState, vm: MainViewModel) {
                     )
                 }
             }
+        } else {
+            val spatialEnabled = state.playerState.spatialEnabled
+            val canToggleSpatial = state.activeBaseUrl.isNotBlank()
+            Spacer(Modifier.height(10.dp))
+            FilterChip(
+                selected = spatialEnabled,
+                onClick = { vm.togglePcSpatial() },
+                enabled = canToggleSpatial,
+                leadingIcon = {
+                    Icon(
+                        Icons.Rounded.SpatialAudio,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                label = { Text("Spatial 3D", fontSize = 11.sp) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MonoColors.AccentSoft,
+                    selectedLabelColor = MonoColors.Accent,
+                    selectedLeadingIconColor = MonoColors.Accent
+                ),
+                border = FilterChipDefaults.filterChipBorder(
+                    enabled = canToggleSpatial,
+                    selected = spatialEnabled,
+                    borderColor = MonoColors.Border,
+                    selectedBorderColor = MonoColors.Accent
+                )
+            )
         }
 
         Spacer(Modifier.height(10.dp))

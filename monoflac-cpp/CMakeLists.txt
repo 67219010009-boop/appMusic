@@ -25,6 +25,7 @@ endif()
 
 set(CORE_SOURCES
     src/core/equalizer.cpp
+    src/core/spatial_dsp.cpp
     src/core/lrc_parser.cpp
     src/core/metadata.cpp
     src/core/playlist_store.cpp

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/equalizer.hpp"
+#include "core/spatial_dsp.hpp"
 
 namespace monoflac {
 
@@ -69,6 +70,10 @@ public:
     EqualizerDSP& equalizer() { return eq_; }
     const EqualizerDSP& equalizer() const { return eq_; }
 
+    // Binaural Virtual Surround / Spatial Soundstage DSP
+    SpatialDSP& spatial() { return spatial_; }
+    const SpatialDSP& spatial() const { return spatial_; }
+
     // Callbacks (invoked from audio thread; caller should marshal to UI thread if needed)
     void setOnEos(std::function<void()> cb);
     void setOnStateChanged(std::function<void(PlaybackState)> cb);
@@ -84,6 +89,7 @@ private:
     void notifyOutputFallback(const std::string& dev);
 
     EqualizerDSP eq_;
+    SpatialDSP spatial_;
 
     std::atomic<uint64_t> playback_gen_{0};
     std::atomic<PlaybackState> state_{PlaybackState::Stopped};

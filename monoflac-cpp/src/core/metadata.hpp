@@ -20,11 +20,14 @@ struct TrackInfo {
     int channels = 2;
     int64_t file_size = 0;
     int64_t bitrate = 0;  // bits per second
+    bool is_atmos = false;
 
     // Clean technical spec without [HI-RES] badge, e.g. "24-bit / 96.0 kHz • 2854 kbps"
     std::string formatSpec() const;
 };
 
+const std::vector<std::string>& supportedAudioExtensions();
+std::string supportedAudioFileDialogFilter();
 bool isSupportedAudioFile(const std::string& path);
 TrackInfo extractTrackInfo(const std::string& file_path);
 std::vector<uint8_t> extractCoverArtBytes(const std::string& file_path);

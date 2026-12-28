@@ -210,5 +210,46 @@ class RemoteCoreTest {
         assertNotNull(ok)
         assertEquals("playing", ok!!.state)
         assertEquals(7L, ok.playlistRevision)
+        assertFalse(ok.spatialEnabled)
+        assertFalse(ok.track.isAtmos)
+    }
+
+    @Test
+    fun spatialAndAtmosStateComparisonAndJsonParsing() {
+        val base = PlayerState(
+            state = "playing",
+            spatialEnabled = false,
+            track = TrackSummary(index = 0, title = "Atmos Track", spec = "E-AC-3 • 5.1", isAtmos = false)
+        )
+        assertFalse(base.sameDiscreteStateAs(base.copy(spatialEnabled = true)))
+        assertTrue(base.sameDiscreteStateAs(base.copy(position = 42.0)))
+        assertFalse(base.sameDiscreteStateAs(base.copy(track = base.track.copy(isAtmos = true))))
+
+        val api = MonoFlacApiClient()
+        val withSpatialOn = api.parseStateOrNull(
+            """{"state":"playing","spatial_enabled":true,"track":{"title":"Track","spec":"E-AC-3 5.1","is_atmos":true}}"""
+        )
+        assertNotNull(withSpatialOn)
+        assertTrue(withSpatialOn!!.spatialEnabled)
+        assertTrue(withSpatialOn.track.isAtmos)
+        assertEquals("E-AC-3 5.1 • ATMOS", withSpatialOn.track.displaySpec)
+
+        val withSpatialOff = api.parseStateOrNull(
+            """{"state":"paused","spatial_enabled":false,"track":{"title":"Track","spec":"TRUEHD ATMOS 7.1","is_atmos":true}}"""
+        )
+        assertNotNull(withSpatialOff)
+        assertFalse(withSpatialOff!!.spatialEnabled)
+        assertTrue(withSpatialOff.track.isAtmos)
+        assertEquals("TRUEHD ATMOS 7.1", withSpatialOff.track.displaySpec)
+
+        val withInvalidValues = api.parseStateOrNull(
+            """{"state":"stopped","spatial_enabled":"invalid","track":{"title":"Track","is_atmos":null}}"""
+        )
+        assertNotNull(withInvalidValues)
+        assertFalse(withInvalidValues!!.spatialEnabled)
+        assertFalse(withInvalidValues.track.isAtmos)
+
+        assertEquals("DOLBY ATMOS", TrackSummary(spec = "", isAtmos = true).displaySpec)
+        assertEquals("FLAC 24/96", TrackSummary(spec = "FLAC 24/96", isAtmos = false).displaySpec)
     }
 }

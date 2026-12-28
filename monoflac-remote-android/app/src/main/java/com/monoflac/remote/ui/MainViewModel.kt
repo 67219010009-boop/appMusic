@@ -72,6 +72,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPcVolume(volume: Double) = engine.setPcVolume(volume)
     fun adjustPcVolumeBy(delta: Double) = engine.adjustPcVolumeBy(delta)
     fun togglePcMute() = engine.togglePcMute()
+    fun setPcSpatial(enabled: Boolean) = engine.setPcSpatial(enabled)
+    fun togglePcSpatial() = engine.togglePcSpatial()
     fun cyclePlayMode() = engine.cyclePlayMode()
     fun toggleShuffle() = engine.toggleShuffle()
     fun coverUrlFor(playlist: String, index: Int, track: TrackSummary? = null): String? =

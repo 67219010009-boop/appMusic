@@ -57,6 +57,8 @@ private:
     void updateTrackActionStates();
     void updatePlayPauseUi(PlaybackState st);
     void updateVolumeUi(int vol_pct);
+    void updateSpatialToggleUi(bool enabled);
+    void toggleSpatial();
     void updateEqToggleUi(bool visible);
     void updateLyricsToggleUi(bool visible);
     void updateRemoteToggleUi(bool running);
@@ -157,6 +159,7 @@ private:
     QPushButton* btn_mute_ = nullptr;
     ClickSeekSlider* vol_slider_ = nullptr;
     QLabel* lbl_vol_pct_ = nullptr;
+    QPushButton* btn_spatial_toggle_ = nullptr;
     QPushButton* btn_eq_toggle_ = nullptr;
     QPushButton* btn_lrc_toggle_ = nullptr;
     QPushButton* btn_remote_ = nullptr;

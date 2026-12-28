@@ -829,6 +829,7 @@ bool AudioEngine::load(const std::string& file_path, bool auto_play, double star
     position_sec_.store(std::max(0.0, start_sec));
     duration_sec_.store(0.0);
     eq_.resetFilterState();
+    spatial_.resetState();
 
     {
         std::lock_guard<std::mutex> lock(pause_mutex_);
@@ -875,6 +876,8 @@ void AudioEngine::pause() {
 
 void AudioEngine::stop() {
     stopThread();
+    eq_.resetFilterState();
+    spatial_.resetState();
     position_sec_.store(0.0);
     notifyState(PlaybackState::Stopped);
 }
@@ -1027,7 +1030,9 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
 
     const int src_rate = codec_ctx->sample_rate > 0 ? codec_ctx->sample_rate : 44100;
     const int src_channels = codec_ctx->ch_layout.nb_channels > 0 ? codec_ctx->ch_layout.nb_channels : 2;
-    int out_channels = src_channels;
+    const bool need_downmix = (src_channels > 2);
+    const int target_out_channels = need_downmix ? 2 : src_channels;
+    int out_channels = target_out_channels;
     unsigned int out_rate = static_cast<unsigned int>(src_rate);
 #ifndef _WIN32
     snd_pcm_format_t alsa_fmt = SND_PCM_FORMAT_FLOAT_LE;
@@ -1039,7 +1044,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
         if (!opened) {
             if (device != "default") {
                 out_rate = static_cast<unsigned int>(src_rate);
-                out_channels = src_channels;
+                out_channels = target_out_channels;
                 if (!wasapi.open("default", out_rate, out_channels, out_rate, out_channels)) {
                     cleanup();
                     notifyError(AudioErrorKind::OutputDevice, "Failed to open Windows WASAPI audio output");
@@ -1124,7 +1129,8 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
         }
 
         AVChannelLayout out_layout{};
-        if (out_channels == in_layout.nb_channels) {
+        if (need_downmix || out_channels == in_layout.nb_channels) {
+            // Preserve full discrete multichannel layout so SpatialDSP renders binaural / BS.775 fold-down
             av_channel_layout_copy(&out_layout, &in_layout);
         } else {
             av_channel_layout_default(&out_layout, out_channels);
@@ -1157,6 +1163,8 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
 
     if (start_sec > 0.0) {
         performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, start_sec);
+        eq_.resetFilterState();
+        spatial_.resetState();
         current_pos_sec = start_sec;
         discard_until_sec = start_sec;
         last_reported_pos = start_sec;
@@ -1167,6 +1175,11 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     frame = av_frame_alloc();
 
     std::vector<float> pcm_buf;
+    std::vector<float> multich_buf;
+    pcm_buf.reserve(static_cast<size_t>(4096 * std::max(1, out_channels)));
+    if (need_downmix) {
+        multich_buf.reserve(static_cast<size_t>(4096 * src_channels));
+    }
 #ifndef _WIN32
     std::vector<int32_t> s32_buf;
     std::vector<int16_t> s16_buf;
@@ -1211,7 +1224,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             const unsigned int prev_rate = out_rate;
             const int prev_channels = out_channels;
             unsigned int new_rate = static_cast<unsigned int>(src_rate);
-            int new_channels = src_channels;
+            int new_channels = target_out_channels;
 #ifdef _WIN32
             wasapi.close(false);
             bool fallback_ok = wasapi.open("default", new_rate, new_channels, new_rate, new_channels);
@@ -1259,6 +1272,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 const double resume_pos = std::max(0.0, current_pos_sec);
                 performFfmpegSeek(fmt_ctx, codec_ctx, swr_ctx, stream, audio_idx, resume_pos);
                 eq_.resetFilterState();
+                spatial_.resetState();
                 current_pos_sec = resume_pos;
                 discard_until_sec = resume_pos;
                 last_reported_pos = resume_pos;
@@ -1324,18 +1338,42 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
                 AV_ROUND_UP);
             if (max_out_samples <= 0) continue;
 
-            pcm_buf.resize(static_cast<size_t>(max_out_samples * out_channels));
-            uint8_t* out_planes[1] = {reinterpret_cast<uint8_t*>(pcm_buf.data())};
-
-            int converted = swr_convert(
-                swr_ctx,
-                out_planes,
-                max_out_samples,
-                const_cast<const uint8_t**>(frame->extended_data),
-                frame->nb_samples);
+            int converted = 0;
+            if (need_downmix && out_channels == 2) {
+                multich_buf.resize(static_cast<size_t>(max_out_samples) * static_cast<size_t>(src_channels));
+                uint8_t* out_planes[1] = {reinterpret_cast<uint8_t*>(multich_buf.data())};
+                converted = swr_convert(
+                    swr_ctx,
+                    out_planes,
+                    max_out_samples,
+                    const_cast<const uint8_t**>(frame->extended_data),
+                    frame->nb_samples);
+            } else {
+                pcm_buf.resize(static_cast<size_t>(max_out_samples) * static_cast<size_t>(out_channels));
+                uint8_t* out_planes[1] = {reinterpret_cast<uint8_t*>(pcm_buf.data())};
+                converted = swr_convert(
+                    swr_ctx,
+                    out_planes,
+                    max_out_samples,
+                    const_cast<const uint8_t**>(frame->extended_data),
+                    frame->nb_samples);
+            }
 
             if (converted > 0) {
                 const size_t n_frames = static_cast<size_t>(converted);
+
+                // 0. Spatial DSP / Binaural Virtual Surround (before EQ & volume).
+                // For multichannel (>2ch), always render to stereo (binaural ON / BS.775 OFF).
+                // For 2.0 stereo, run in-place only when enabled or crossfading out (bit-perfect when OFF).
+                if (need_downmix && out_channels == 2) {
+                    pcm_buf.resize(n_frames * 2);
+                    spatial_.processToStereo(
+                        multich_buf.data(), src_channels, pcm_buf.data(), converted, static_cast<int>(out_rate));
+                } else if (src_channels == 2 && out_channels == 2 &&
+                           spatial_.needsStereoProcessing()) {
+                    spatial_.processToStereo(
+                        pcm_buf.data(), 2, pcm_buf.data(), converted, static_cast<int>(out_rate));
+                }
 
                 // 1. Apply 10-band EQ only if enabled (true bit-perfect bypass when OFF!)
                 eq_.processInterleaved(pcm_buf.data(), n_frames, static_cast<int>(out_rate), out_channels);
@@ -1407,6 +1445,7 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
             }
 #endif
             eq_.resetFilterState();
+            spatial_.resetState();
             current_pos_sec = seek_target;
             discard_until_sec = seek_target;
             last_reported_pos = seek_target;

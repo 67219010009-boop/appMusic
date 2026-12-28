@@ -18,6 +18,13 @@ extern "C" {
 #include <libavutil/dict.h>
 }
 
+#ifndef AV_PROFILE_EAC3_DDP_ATMOS
+#define AV_PROFILE_EAC3_DDP_ATMOS 30
+#endif
+#ifndef AV_PROFILE_TRUEHD_ATMOS
+#define AV_PROFILE_TRUEHD_ATMOS 30
+#endif
+
 namespace monoflac {
 
 namespace {
@@ -26,6 +33,63 @@ std::string toLower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
+}
+
+bool containsTokenAtmosOrJoc(const std::string& text) {
+    const std::string low = toLower(text);
+    if (low.find("atmos") != std::string::npos) return true;
+    static const std::regex kJocRe(R"(\bjoc\b)", std::regex::icase);
+    return std::regex_search(low, kJocRe);
+}
+
+bool dictHasAtmosHint(AVDictionary* dict) {
+    if (!dict) return false;
+    AVDictionaryEntry* entry = nullptr;
+    while ((entry = av_dict_get(dict, "", entry, AV_DICT_IGNORE_SUFFIX)) != nullptr) {
+        if (!entry->key || !entry->value) continue;
+        const std::string key = toLower(entry->key);
+        // Skip free-text music metadata to avoid false positives like song title "Atmosphere"
+        if (key == "title" || key == "artist" || key == "album" || key == "album_artist" ||
+            key == "composer" || key == "genre" || key == "lyrics" ||
+            key == "unsyncedlyrics" || key == "syncedlyrics" || key == "uslt") {
+            continue;
+        }
+        if (containsTokenAtmosOrJoc(key) || containsTokenAtmosOrJoc(entry->value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string formatCodecLabel(AVCodecID codec_id, const std::string& ext_lower) {
+    switch (codec_id) {
+        case AV_CODEC_ID_EAC3:   return "E-AC3";
+        case AV_CODEC_ID_TRUEHD: return "TrueHD";
+        case AV_CODEC_ID_AC3:    return "AC3";
+        case AV_CODEC_ID_AAC:    return "AAC";
+        case AV_CODEC_ID_MLP:    return "MLP";
+        default: break;
+    }
+    if (codec_id != AV_CODEC_ID_NONE) {
+        const char* cname = avcodec_get_name(codec_id);
+        if (cname && cname[0] != '\0' && std::string(cname) != "none") {
+            std::string cs = cname;
+            if (cs.rfind("pcm_", 0) == 0) return "WAV";
+            std::transform(cs.begin(), cs.end(), cs.begin(),
+                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            return cs;
+        }
+    }
+    if (ext_lower == ".eac3" || ext_lower == ".ec3") return "E-AC3";
+    if (ext_lower == ".thd") return "TrueHD";
+    if (ext_lower == ".ac3") return "AC3";
+    if (ext_lower == ".aac") return "AAC";
+    if (ext_lower == ".mlp") return "MLP";
+    std::string ext = ext_lower;
+    if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return ext;
 }
 
 std::string getTagCaseInsensitive(AVDictionary* dict, const std::vector<const char*>& keys, int flags = 0) {
@@ -41,12 +105,32 @@ std::string getTagCaseInsensitive(AVDictionary* dict, const std::vector<const ch
 
 }  // namespace
 
-bool isSupportedAudioFile(const std::string& path) {
-    static const std::set<std::string> kExts = {
-        ".flac", ".wav", ".wave", ".ogg", ".oga", ".mp3", ".m4a", ".opus", ".alac", ".ape", ".wv"
+const std::vector<std::string>& supportedAudioExtensions() {
+    static const std::vector<std::string> kExts = {
+        ".flac", ".wav", ".wave", ".ogg", ".oga", ".mp3", ".m4a", ".mp4",
+        ".aac", ".opus", ".alac", ".ape", ".wv", ".ac3", ".ec3", ".eac3",
+        ".mka", ".thd", ".mlp"
     };
+    return kExts;
+}
+
+std::string supportedAudioFileDialogFilter() {
+    std::string patterns;
+    const auto& exts = supportedAudioExtensions();
+    for (size_t i = 0; i < exts.size(); ++i) {
+        if (i > 0) patterns += ' ';
+        patterns += '*' + exts[i];
+    }
+    return "Audio Files (" + patterns + ");;All Files (*)";
+}
+
+bool isSupportedAudioFile(const std::string& path) {
+    static const std::unordered_set<std::string> kExtSet = []() {
+        const auto& exts = supportedAudioExtensions();
+        return std::unordered_set<std::string>(exts.begin(), exts.end());
+    }();
     std::string ext = toLower(pathToUtf8(utf8Path(path).extension()));
-    return kExts.count(ext) > 0;
+    return kExtSet.count(ext) > 0;
 }
 
 std::string TrackInfo::formatSpec() const {
@@ -70,13 +154,35 @@ std::string TrackInfo::formatSpec() const {
         res += buf;
     }
 
-    if (res.empty()) {
-        std::string ext = pathToUtf8(utf8Path(path).extension());
-        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        return ext.empty() ? "AUDIO" : ext;
+    // Preserve 1ch/2ch non-Atmos output identically to before
+    if (!is_atmos && channels <= 2) {
+        if (res.empty()) {
+            std::string ext = pathToUtf8(utf8Path(path).extension());
+            if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            return ext.empty() ? "AUDIO" : ext;
+        }
+        return res;
     }
+
+    if (channels > 2) {
+        const std::string layout = formatChannelLayout(channels);
+        if (!res.empty()) res += " • ";
+        res += layout;
+    }
+
+    if (is_atmos) {
+        if (res.empty()) {
+            if (!codec.empty() && toLower(codec).find("atmos") == std::string::npos) {
+                res = codec;
+            } else {
+                res = (channels > 0) ? formatChannelLayout(channels) : "Spatial";
+            }
+        }
+        return "Dolby Atmos (" + res + ")";
+    }
+
     return res;
 }
 
@@ -128,15 +234,18 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
                 if (info.bitrate <= 0 && cp->bit_rate > 0) {
                     info.bitrate = cp->bit_rate;
                 }
-                if (cp->codec_id != AV_CODEC_ID_NONE) {
-                    const char* cname = avcodec_get_name(cp->codec_id);
-                    if (cname && cname[0] != '\0' && std::string(cname) != "none") {
-                        std::string cs = cname;
-                        if (cs.rfind("pcm_", 0) == 0) cs = "WAV";
-                        std::transform(cs.begin(), cs.end(), cs.begin(),
-                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-                        info.codec = cs;
-                    }
+                const std::string ext_lower = toLower(pathToUtf8(fp.extension()));
+                info.codec = formatCodecLabel(cp->codec_id, ext_lower);
+                if ((cp->codec_id == AV_CODEC_ID_EAC3 && cp->profile == AV_PROFILE_EAC3_DDP_ATMOS) ||
+                    (cp->codec_id == AV_CODEC_ID_TRUEHD && cp->profile == AV_PROFILE_TRUEHD_ATMOS)) {
+                    info.is_atmos = true;
+                }
+            }
+
+            if (!info.is_atmos) {
+                if (dictHasAtmosHint(fmt_ctx->metadata) ||
+                    (audio_stream && dictHasAtmosHint(audio_stream->metadata))) {
+                    info.is_atmos = true;
                 }
             }
 
@@ -169,11 +278,7 @@ TrackInfo extractTrackInfo(const std::string& file_path) {
     }
 
     if (info.codec.empty()) {
-        std::string ext = pathToUtf8(fp.extension());
-        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
-        std::transform(ext.begin(), ext.end(), ext.begin(),
-            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-        info.codec = ext;
+        info.codec = formatCodecLabel(AV_CODEC_ID_NONE, toLower(pathToUtf8(fp.extension())));
     }
 
     if (info.bitrate <= 0 && info.file_size > 0 && info.duration > 0.0) {
@@ -422,12 +527,21 @@ std::string formatFileSize(int64_t bytes) {
 }
 
 std::string formatChannelLayout(int channels) {
-    if (channels <= 0) return "—";
-    if (channels == 1) return "Mono";
-    if (channels == 2) return "Stereo";
-    if (channels == 6) return "5.1";
-    if (channels == 8) return "7.1";
-    return std::to_string(channels) + " ch";
+    switch (channels) {
+        case 1:  return "Mono";
+        case 2:  return "Stereo";
+        case 3:  return "2.1";
+        case 4:  return "Quad";
+        case 5:  return "5.0";
+        case 6:  return "5.1";
+        case 7:  return "6.1";
+        case 8:  return "7.1";
+        case 9:  return "7.1.1";
+        case 10: return "7.1.2";
+        case 11: return "7.1.3";
+        case 12: return "7.1.4";
+        default: return (channels <= 0) ? "—" : (std::to_string(channels) + " ch");
+    }
 }
 
 namespace {

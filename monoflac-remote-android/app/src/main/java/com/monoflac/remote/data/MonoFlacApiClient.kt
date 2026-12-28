@@ -84,7 +84,8 @@ class MonoFlacApiClient {
                                 album = o.optString("album"),
                                 duration = o.optDouble("duration", 0.0),
                                 codec = o.optString("codec"),
-                                spec = o.optString("spec")
+                                spec = o.optString("spec"),
+                                isAtmos = o.optBoolean("is_atmos", false)
                             )
                         )
                     }
@@ -155,6 +156,9 @@ class MonoFlacApiClient {
         }.getOrNull()
     }
 
+    suspend fun setSpatial(baseUrl: String, token: String, enabled: Boolean): PlayerState? =
+        postControl(baseUrl, token, "spatial", JSONObject().put("enabled", enabled))
+
     suspend fun postControl(
         baseUrl: String,
         token: String,
@@ -205,6 +209,7 @@ class MonoFlacApiClient {
             shuffle = o.optBoolean("shuffle", false),
             eqEnabled = o.optBoolean("eq_enabled", false),
             eqPreset = o.optString("eq_preset", "Flat"),
+            spatialEnabled = o.optBoolean("spatial_enabled", false),
             pcMuted = o.optBoolean("pc_muted", false),
             outputLabel = o.optString("output_label", "Auto"),
             playlistRevision = o.optLong("playlist_revision", 0L),
@@ -219,7 +224,8 @@ class MonoFlacApiClient {
                 bitDepth = tr.optInt("bit_depth"),
                 channels = tr.optInt("channels", 2),
                 duration = tr.optDouble("duration", 0.0),
-                spec = tr.optString("spec")
+                spec = tr.optString("spec"),
+                isAtmos = tr.optBoolean("is_atmos", false)
             )
         )
     }

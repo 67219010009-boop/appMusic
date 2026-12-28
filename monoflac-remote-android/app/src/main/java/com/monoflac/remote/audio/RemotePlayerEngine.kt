@@ -116,6 +116,7 @@ class RemotePlayerEngine private constructor(context: Context) {
     private var exoPlayer: ExoPlayer? = null
     private var pollJob: Job? = null
     private var volumeJob: Job? = null
+    private var spatialRequestSeq: Long = 0L
     private var lastLoadedLyricsKey: String = ""
     private var lastLyricsFailMs: Long = 0L
     private var phoneTranscodeOffsetSec: Double = 0.0
@@ -973,6 +974,31 @@ class RemotePlayerEngine private constructor(context: Context) {
         sendPcControl("mute", JSONObject().put("muted", !_uiState.value.playerState.pcMuted))
     }
 
+    fun setPcSpatial(enabled: Boolean) {
+        val st = _uiState.value
+        if (st.activeBaseUrl.isBlank()) return
+        val prev = st.playerState.spatialEnabled
+        val reqSeq = ++spatialRequestSeq
+        _uiState.update { it.copy(playerState = it.playerState.copy(spatialEnabled = enabled)) }
+        scope.launch {
+            val ps = api.setSpatial(st.activeBaseUrl, st.config.token, enabled)
+            if (reqSeq != spatialRequestSeq) return@launch
+            if (ps != null) {
+                applyPcState(ps)
+            } else {
+                _uiState.update { cur ->
+                    if (cur.playerState.spatialEnabled == enabled) {
+                        cur.copy(playerState = cur.playerState.copy(spatialEnabled = prev))
+                    } else cur
+                }
+            }
+        }
+    }
+
+    fun togglePcSpatial() {
+        setPcSpatial(!_uiState.value.playerState.spatialEnabled)
+    }
+
     fun setPlayMode(mode: Int) {
         val clamped = mode.coerceIn(0, 2)
         val ps = _uiState.value.playerState
@@ -1000,17 +1026,21 @@ class RemotePlayerEngine private constructor(context: Context) {
         return api.buildCoverUrl(st.activeBaseUrl, st.config.token, playlist, index, track?.cacheTag ?: "")
     }
 
+    private fun applyPcState(ps: PlayerState) {
+        checkPlaylistRevision(ps.playlistRevision)
+        _uiState.update { it.copy(playerState = ps) }
+        updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
+        ensureArtworkCached(ps.playlist, ps.trackIndex, ps.track)
+        ensureLyricsLoaded(ps.playlist, ps.trackIndex, ps.track)
+        notifySessionChanged()
+    }
+
     private fun sendPcControl(action: String, payload: JSONObject = JSONObject()) {
         val st = _uiState.value
         if (st.activeBaseUrl.isBlank()) return
         scope.launch {
             api.postControl(st.activeBaseUrl, st.config.token, action, payload)?.let { ps ->
-                checkPlaylistRevision(ps.playlistRevision)
-                _uiState.update { it.copy(playerState = ps) }
-                updateClock(ps.position, ps.duration, ps.isPlaying, force = true)
-                ensureArtworkCached(ps.playlist, ps.trackIndex, ps.track)
-                ensureLyricsLoaded(ps.playlist, ps.trackIndex, ps.track)
-                notifySessionChanged()
+                applyPcState(ps)
             }
         }
     }

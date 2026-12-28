@@ -373,7 +373,20 @@ void TrackHoverCard::populateTextFields(const TrackInfo& track) {
         codec = ext.empty() ? "AUDIO" : ext;
     }
     std::string spec = track.formatSpec();
-    std::string fmt_line = (spec == codec) ? codec : (codec + " • " + spec);
+    auto toLowerCopy = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    const std::string codec_low = toLowerCopy(codec);
+    const std::string spec_low = toLowerCopy(spec);
+    std::string fmt_line;
+    if (spec == codec || spec_low.find(codec_low) != std::string::npos ||
+        (codec_low.find("atmos") != std::string::npos && spec_low.find("atmos") != std::string::npos)) {
+        fmt_line = spec;
+    } else {
+        fmt_line = codec + " • " + spec;
+    }
     QFontMetrics fmt_fm(format_lbl_->font());
     format_lbl_->setText(fmt_fm.elidedText(QString::fromStdString(fmt_line), Qt::ElideRight, badge_text_max_w));
 

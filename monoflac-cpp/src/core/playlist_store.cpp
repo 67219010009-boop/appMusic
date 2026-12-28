@@ -370,6 +370,7 @@ void PlaylistStore::load() {
                     t.channels = o.value("channels").toInt(2);
                     t.file_size = static_cast<int64_t>(o.value("file_size").toDouble(0.0));
                     t.bitrate = static_cast<int64_t>(o.value("bitrate").toDouble(0.0));
+                    t.is_atmos = o.value("is_atmos").toBool(false);
                     if (!t.path.empty()) list.push_back(std::move(t));
                 }
                 playlists_[name] = std::move(list);
@@ -429,6 +430,7 @@ void PlaylistStore::save() const {
                 o["channels"] = t.channels;
                 o["file_size"] = static_cast<double>(t.file_size);
                 o["bitrate"] = static_cast<double>(t.bitrate);
+                o["is_atmos"] = t.is_atmos;
                 arr.append(o);
             }
         }
@@ -453,6 +455,7 @@ AppSettings PlaylistStore::loadSettings() const {
             QJsonObject o = doc.object();
             s.volume = std::clamp(o.value("volume").toDouble(1.0), 0.0, 1.0);
             s.eq_enabled = o.value("eq_enabled").toBool(false);
+            s.spatial_enabled = o.value("spatial_enabled").toBool(false);
             s.eq_preamp = std::clamp(o.value("eq_preamp").toDouble(0.0), kEqMinDb, kEqMaxDb);
             s.eq_preset = o.value("eq_preset").toString("Flat").toStdString();
             s.output_device = o.value("output_device").toString("default").toStdString();
@@ -490,6 +493,7 @@ void PlaylistStore::saveSettings(const AppSettings& s) const {
     QJsonObject o;
     o["volume"] = s.volume;
     o["eq_enabled"] = s.eq_enabled;
+    o["spatial_enabled"] = s.spatial_enabled;
     o["eq_preamp"] = s.eq_preamp;
     o["eq_preset"] = QString::fromStdString(s.eq_preset);
     o["output_device"] = QString::fromStdString(s.output_device);

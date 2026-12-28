@@ -14,6 +14,7 @@ namespace monoflac {
 struct AppSettings {
     double volume = 1.0;
     bool eq_enabled = false;
+    bool spatial_enabled = false;
     double eq_preamp = 0.0;
     std::array<double, kEqBandCount> eq_bands = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::string eq_preset = "Flat";

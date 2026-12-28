@@ -85,6 +85,10 @@ QByteArray guessAudioMime(const std::string& path) {
     if (ext == ".opus") return "audio/opus";
     if (ext == ".m4a" || ext == ".mp4" || ext == ".alac") return "audio/mp4";
     if (ext == ".aac") return "audio/aac";
+    if (ext == ".ac3") return "audio/ac3";
+    if (ext == ".ec3" || ext == ".eac3") return "audio/eac3";
+    if (ext == ".mka") return "audio/x-matroska";
+    if (ext == ".thd" || ext == ".mlp") return "audio/vnd.dolby.mlp";
     return "application/octet-stream";
 }
 
@@ -510,6 +514,7 @@ QByteArray RemoteServer::buildStateJson() const {
     root["play_mode"] = snap.play_mode;
     root["shuffle"] = snap.shuffle;
     root["eq_enabled"] = snap.eq_enabled;
+    root["spatial_enabled"] = snap.spatial_enabled;
     root["eq_preset"] = QString::fromStdString(snap.eq_preset);
     root["pc_muted"] = snap.pc_muted;
     root["output_label"] = QString::fromStdString(snap.output_label);
@@ -527,6 +532,7 @@ QByteArray RemoteServer::buildStateJson() const {
     tr["bitrate"] = static_cast<double>(snap.track.bitrate);
     tr["file_size"] = static_cast<double>(snap.track.file_size);
     tr["duration"] = snap.track.duration;
+    tr["is_atmos"] = snap.track.is_atmos;
     tr["spec"] = QString::fromStdString(snap.track.formatSpec());
     root["track"] = tr;
 
@@ -633,6 +639,7 @@ void RemoteServer::handleHttpRequest(ClientConn* conn) {
                 o["album"] = QString::fromStdString(t.album);
                 o["duration"] = t.duration;
                 o["codec"] = QString::fromStdString(t.codec);
+                o["is_atmos"] = t.is_atmos;
                 o["spec"] = QString::fromStdString(t.formatSpec());
                 arr.append(o);
             }
@@ -901,6 +908,7 @@ void RemoteServer::handleStreamRequest(
         }
         args << QStringLiteral("-i") << qpath
              << QStringLiteral("-vn")
+             << QStringLiteral("-ac") << QStringLiteral("2")
              << QStringLiteral("-c:a") << QStringLiteral("libopus")
              << QStringLiteral("-b:a") << bitrate
              << QStringLiteral("-f") << QStringLiteral("ogg")
@@ -1022,6 +1030,8 @@ void RemoteServer::handleControlRequest(QTcpSocket* sock, const std::string& act
             std::string preset = obj.value("preset").toString().toStdString();
             callbacks_.set_eq(en, preset);
         }
+    } else if (action == "spatial") {
+        if (callbacks_.set_spatial) callbacks_.set_spatial(obj.value("enabled").toBool(false));
     } else if (action == "mute") {
         if (callbacks_.set_muted) callbacks_.set_muted(obj.value("muted").toBool(false));
     } else if (action == "sync_phone") {
