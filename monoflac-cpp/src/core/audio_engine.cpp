@@ -1012,8 +1012,18 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     }
 
     codec_ctx = avcodec_alloc_context3(codec);
-    if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0 ||
-        avcodec_open2(codec_ctx, codec, nullptr) < 0) {
+    AVDictionary* codec_opts = nullptr;
+    if (stream->codecpar->codec_id == AV_CODEC_ID_AC3 ||
+        stream->codecpar->codec_id == AV_CODEC_ID_EAC3) {
+        // Disable Dolby DRC attenuation so Atmos/E-AC3 plays at full dynamic loudness.
+        av_dict_set(&codec_opts, "drc_scale", "0", 0);
+    }
+    const bool codec_ok =
+        codec_ctx &&
+        avcodec_parameters_to_context(codec_ctx, stream->codecpar) >= 0 &&
+        avcodec_open2(codec_ctx, codec, codec_opts ? &codec_opts : nullptr) >= 0;
+    av_dict_free(&codec_opts);
+    if (!codec_ok) {
         cleanup();
         notifyError(AudioErrorKind::FileDecode, "Failed to initialize audio decoder");
         finishStopped(false);
@@ -1031,6 +1041,12 @@ void AudioEngine::playbackLoop(uint64_t gen, std::string file_path, double start
     const int src_rate = codec_ctx->sample_rate > 0 ? codec_ctx->sample_rate : 44100;
     const int src_channels = codec_ctx->ch_layout.nb_channels > 0 ? codec_ctx->ch_layout.nb_channels : 2;
     const bool need_downmix = (src_channels > 2);
+    const bool is_dolby_multich =
+        need_downmix &&
+        (stream->codecpar->codec_id == AV_CODEC_ID_EAC3 ||
+         stream->codecpar->codec_id == AV_CODEC_ID_AC3 ||
+         stream->codecpar->codec_id == AV_CODEC_ID_TRUEHD);
+    spatial_.setMultichannelMakeupGain(is_dolby_multich ? 1.78f : 1.0f);  // +5.0 dB for Dolby -18 LUFS tracks
     const int target_out_channels = need_downmix ? 2 : src_channels;
     int out_channels = target_out_channels;
     unsigned int out_rate = static_cast<unsigned int>(src_rate);

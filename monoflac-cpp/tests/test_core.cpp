@@ -1630,6 +1630,62 @@ void testSpatialDspBypassCrossfeedAndSurround() {
         }
     }
 
+    // 6. Multichannel Dolby makeup gain (+5 dB) leaves 2.0 stereo bypass bit-perfect,
+    // boosts moderate 5.1 output by ~1.78x, keeps hot peaks <= 1.0f, and matches Wet/Dry RMS.
+    {
+        SpatialDSP dsp;
+        dsp.setMultichannelMakeupGain(1.78f);
+        assert(std::fabs(dsp.multichannelMakeupGain() - 1.78f) < 1e-4f);
+
+        // 2.0 stereo bypass must remain bit-perfect even with makeup gain set
+        std::vector<float> stereo(n * 2);
+        for (int i = 0; i < n; ++i) {
+            stereo[2 * i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+            stereo[2 * i + 1] = -0.35f * std::sin(2.0f * 3.14159265f * 660.0f * i / sr);
+        }
+        stereo[0] = 1.0f;
+        stereo[1] = 1e-25f;
+        auto orig = stereo;
+        dsp.processToStereo(stereo.data(), 2, stereo.data(), n, sr);
+        assert(stereo == orig);
+
+        // Moderate 5.1 signal (uncorrelated FL/FR): compare makeup 1.0x vs 1.78x (dry BS.775)
+        std::vector<float> in51(n * 6, 0.0f);
+        for (int i = 0; i < n; ++i) {
+            in51[i * 6 + 0] = 0.2f * std::sin(2.0f * 3.14159265f * 440.0f * i / sr);
+            in51[i * 6 + 1] = 0.2f * std::sin(2.0f * 3.14159265f * 733.0f * i / sr);
+        }
+        std::vector<float> out_base(n * 2, 0.0f), out_boost(n * 2, 0.0f), out_wet(n * 2, 0.0f);
+        SpatialDSP dsp_base;
+        dsp_base.setMultichannelMakeupGain(1.0f);
+        dsp_base.processToStereo(in51.data(), 6, out_base.data(), n, sr);
+        auto [base_l, base_r] = measureRmsLR(out_base, 256, n);
+
+        SpatialDSP dsp_boost;
+        dsp_boost.setMultichannelMakeupGain(1.78f);
+        dsp_boost.processToStereo(in51.data(), 6, out_boost.data(), n, sr);
+        auto [boost_l, boost_r] = measureRmsLR(out_boost, 256, n);
+        assert(std::fabs((boost_l / base_l) - 1.78) < 0.03);
+        assert(std::fabs((boost_r / base_r) - 1.78) < 0.03);
+
+        // Wet vs Dry RMS parity at 1.78x makeup gain
+        SpatialDSP dsp_wet;
+        dsp_wet.setMultichannelMakeupGain(1.78f);
+        dsp_wet.setEnabled(true);
+        dsp_wet.processToStereo(in51.data(), 6, out_wet.data(), n, sr);
+        auto [wet_l, wet_r] = measureRmsLR(out_wet, 512, n);
+        auto [dry_l, dry_r] = measureRmsLR(out_boost, 512, n);
+        const double wet_dry_ratio = (wet_l + wet_r) / (dry_l + dry_r);
+        assert(wet_dry_ratio > 0.75 && wet_dry_ratio < 1.35);
+
+        // Hot 5.1 peaks stay safely soft-limited within [-1.0f, 1.0f]
+        std::fill(in51.begin(), in51.end(), 0.9f);
+        dsp_boost.processToStereo(in51.data(), 6, out_boost.data(), n, sr);
+        for (float v : out_boost) {
+            assert(std::isfinite(v) && v >= -1.0f && v <= 1.0f);
+        }
+    }
+
     std::cout << "[PASS] testSpatialDspBypassCrossfeedAndSurround\n";
 }
 

@@ -31,6 +31,10 @@ public:
         return !enabled_.load(std::memory_order_acquire) && in_channels <= 2 && out_channels <= 2;
     }
 
+    // Multichannel makeup gain (e.g. Dolby Atmos/E-AC3 -18 LUFS normalization; never affects <=2ch bypass).
+    void setMultichannelMakeupGain(float gain);
+    float multichannelMakeupGain() const { return makeup_gain_.load(std::memory_order_acquire); }
+
     // Flushes all delay lines and filter states (call on seek, track switch, stop, rate change).
     void resetState();
 
@@ -84,6 +88,7 @@ private:
     std::atomic<bool> mix_active_{false};
     std::atomic<bool> transitioning_{false};
     std::atomic<bool> has_processed_{false};
+    std::atomic<float> makeup_gain_{1.0f};
 
     mutable std::mutex mutex_;
     int last_sample_rate_ = 0;

@@ -171,6 +171,13 @@ void SpatialDSP::setEnabled(bool enabled) {
     }
 }
 
+void SpatialDSP::setMultichannelMakeupGain(float gain) {
+    if (!std::isfinite(gain)) {
+        gain = 1.0f;
+    }
+    makeup_gain_.store(std::clamp(gain, 0.5f, 3.0f), std::memory_order_release);
+}
+
 void SpatialDSP::resetState() {
     std::lock_guard<std::mutex> lock(mutex_);
     resetFilterStateLocked();
@@ -231,14 +238,14 @@ void SpatialDSP::configureLayoutLocked(int in_channels, int sample_rate) {
         fold_norm_ = 1.0f;
         wet_norm_ = 1.0f;
     } else if (in_channels <= 6) {
-        fold_norm_ = 0.62f;
-        wet_norm_ = 0.56f;
+        fold_norm_ = 0.95f;
+        wet_norm_ = 0.92f;
     } else if (in_channels <= 8) {
-        fold_norm_ = 0.54f;
-        wet_norm_ = 0.49f;
+        fold_norm_ = 0.88f;
+        wet_norm_ = 0.85f;
     } else {
-        fold_norm_ = 0.48f;
-        wet_norm_ = 0.44f;
+        fold_norm_ = 0.82f;
+        wet_norm_ = 0.78f;
     }
 
     const int active_ch = std::min(in_channels, kMaxChannels);
@@ -573,10 +580,11 @@ void SpatialDSP::processToStereo(
             wet_r += er1_r * 0.55f + er2_l * 0.35f;
         }
 
-        dry_l *= fold_norm_;
-        dry_r *= fold_norm_;
-        wet_l *= wet_norm_;
-        wet_r *= wet_norm_;
+        const float makeup = makeup_gain_.load(std::memory_order_acquire);
+        dry_l *= fold_norm_ * makeup;
+        dry_r *= fold_norm_ * makeup;
+        wet_l *= wet_norm_ * makeup;
+        wet_r *= wet_norm_ * makeup;
 
         out_stereo[2 * i] = softLimit(dry_l + (wet_l - dry_l) * mix);
         out_stereo[2 * i + 1] = softLimit(dry_r + (wet_r - dry_r) * mix);
