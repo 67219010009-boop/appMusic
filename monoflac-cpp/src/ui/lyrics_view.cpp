@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <unordered_map>
 
 #include <QColor>
 #include <QElapsedTimer>
@@ -319,6 +321,136 @@ void layoutWordSpans(
     }
 }
 
+double computeLongSyllableBloom(
+    double display_time,
+    double start_sec,
+    double end_sec,
+    bool enable_float,
+    const QString& text) {
+    if (!enable_float || text.trimmed().isEmpty()) return 0.0;
+    const double dur = std::max(0.06, end_sec - start_sec);
+    if (dur <= 0.70) return 0.0;
+    const double p = std::clamp((display_time - start_sec) / dur, 0.0, 1.0);
+    if (p <= 0.0) return 0.0;
+
+    const double t = std::clamp((dur - 0.70) / (1.45 - 0.70), 0.0, 1.0);
+    const double emphasis = t * t * (3.0 - 2.0 * t);
+    if (p < 1.0) {
+        return emphasis * std::pow(std::sin(p * kPi), 0.75);
+    }
+    const double after = std::clamp(1.0 - (display_time - end_sec) / 0.35, 0.0, 1.0);
+    return emphasis * 0.45 * after * after;
+}
+
+struct CachedBloom {
+    QPixmap pixmap;
+    double pad = 0.0;
+    double ascent = 0.0;
+    double descent = 0.0;
+    qreal dpr = 1.0;
+};
+
+// Renders a single lyric span into a HiDPI premultiplied white Gaussian-like blurred halo.
+// Called at most once per held syllable (cached inside AppleLyricsCanvas).
+CachedBloom buildBlurredSpanBloom(
+    const QString& text,
+    const QFont& font,
+    double width,
+    double ascent,
+    double descent,
+    qreal dpr) {
+    CachedBloom out;
+    constexpr double kPad = 12.0;
+    out.pad = kPad;
+    out.ascent = ascent;
+    out.descent = descent;
+    out.dpr = std::max<qreal>(1.0, dpr);
+
+    const int pw = std::max(1, static_cast<int>(std::ceil((std::max(1.0, width) + kPad * 2.0) * out.dpr)));
+    const int ph = std::max(1, static_cast<int>(std::ceil((std::max(1.0, ascent + descent) + kPad * 2.0) * out.dpr)));
+    QImage img(pw, ph, QImage::Format_ARGB32_Premultiplied);
+    img.setDevicePixelRatio(out.dpr);
+    img.fill(Qt::transparent);
+
+    {
+        QPainter tp(&img);
+        tp.setRenderHint(QPainter::Antialiasing, true);
+        tp.setRenderHint(QPainter::TextAntialiasing, true);
+        tp.setFont(font);
+        tp.setPen(Qt::white);
+        tp.drawText(QPointF(kPad, kPad + ascent), text);
+    }
+
+    // 3-pass separable box blur on alpha channel (O(W*H), premultiplied pure white RGB=A).
+    const int w = img.width();
+    const int h = img.height();
+    const int r = std::clamp(static_cast<int>(std::llround(3.0 * out.dpr)), 2, 10);
+    std::vector<uint8_t> a0(static_cast<size_t>(w * h), 0);
+    std::vector<uint8_t> a1(static_cast<size_t>(w * h), 0);
+
+    for (int y = 0; y < h; ++y) {
+        const QRgb* row = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+        const size_t base = static_cast<size_t>(y * w);
+        for (int x = 0; x < w; ++x) {
+            a0[base + static_cast<size_t>(x)] = static_cast<uint8_t>(qAlpha(row[x]));
+        }
+    }
+
+    const int div = r * 2 + 1;
+    auto blurPass = [&](const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, bool horizontal) {
+        if (horizontal) {
+            for (int y = 0; y < h; ++y) {
+                const size_t row_off = static_cast<size_t>(y * w);
+                int sum = 0;
+                for (int k = -r; k <= r; ++k) {
+                    int cx = std::clamp(k, 0, w - 1);
+                    sum += src[row_off + static_cast<size_t>(cx)];
+                }
+                for (int x = 0; x < w; ++x) {
+                    dst[row_off + static_cast<size_t>(x)] = static_cast<uint8_t>(sum / div);
+                    int x_sub = std::clamp(x - r, 0, w - 1);
+                    int x_add = std::clamp(x + r + 1, 0, w - 1);
+                    sum += static_cast<int>(src[row_off + static_cast<size_t>(x_add)]) -
+                           static_cast<int>(src[row_off + static_cast<size_t>(x_sub)]);
+                }
+            }
+        } else {
+            for (int x = 0; x < w; ++x) {
+                int sum = 0;
+                for (int k = -r; k <= r; ++k) {
+                    int cy = std::clamp(k, 0, h - 1);
+                    sum += src[static_cast<size_t>(cy * w + x)];
+                }
+                for (int y = 0; y < h; ++y) {
+                    dst[static_cast<size_t>(y * w + x)] = static_cast<uint8_t>(sum / div);
+                    int y_sub = std::clamp(y - r, 0, h - 1);
+                    int y_add = std::clamp(y + r + 1, 0, h - 1);
+                    sum += static_cast<int>(src[static_cast<size_t>(y_add * w + x)]) -
+                           static_cast<int>(src[static_cast<size_t>(y_sub * w + x)]);
+                }
+            }
+        }
+    };
+
+    for (int pass = 0; pass < 3; ++pass) {
+        blurPass(a0, a1, true);
+        blurPass(a1, a0, false);
+    }
+
+    for (int y = 0; y < h; ++y) {
+        QRgb* row = reinterpret_cast<QRgb*>(img.scanLine(y));
+        const size_t base = static_cast<size_t>(y * w);
+        for (int x = 0; x < w; ++x) {
+            const uint32_t a = a0[base + static_cast<size_t>(x)];
+            row[x] = (a << 24) | (a << 16) | (a << 8) | a;
+        }
+    }
+
+    out.pixmap = QPixmap::fromImage(img);
+    out.pixmap.setDevicePixelRatio(out.dpr);
+    return out;
+}
+
 void drawFeatheredSpan(
     QPainter* painter,
     const QFont& font,
@@ -328,19 +460,31 @@ void drawFeatheredSpan(
     double display_time,
     const QColor& unsung_color,
     const QColor& sung_color,
-    const QColor& glow_color,
     double block_opacity,
-    bool enable_float) {
+    bool enable_float,
+    const CachedBloom* cached_bloom = nullptr) {
     const double dur = std::max(0.06, span.end_sec - span.start_sec);
     const double p = std::clamp((display_time - span.start_sec) / dur, 0.0, 1.0);
+    const double bloom = computeLongSyllableBloom(display_time, span.start_sec, span.end_sec, enable_float, span.text);
     const double dy = enable_float
-        ? ((p > 0.0 && p < 1.0) ? (-2.0 * std::sin(p * kPi)) : (p >= 1.0 ? -0.8 : 0.0))
+        ? (((p > 0.0 && p < 1.0) ? (-2.0 * std::sin(p * kPi)) : (p >= 1.0 ? -0.8 : 0.0)) - 2.6 * bloom)
         : 0.0;
 
     painter->save();
     painter->setFont(font);
     if (std::abs(dy) > 0.01) {
         painter->translate(0.0, dy);
+    }
+    if (bloom > 0.02) {
+        const double text_h = (font.pixelSize() > 0)
+            ? static_cast<double>(font.pixelSize())
+            : (std::max(12.0, font.pointSizeF()) * 1.333);
+        const double pivot_x = base_x + span.x + span.width * 0.5;
+        const double pivot_y = baseline_y - text_h * 0.35;
+        const double scale = 1.0 + 0.065 * bloom;
+        painter->translate(pivot_x, pivot_y);
+        painter->scale(scale, scale);
+        painter->translate(-pivot_x, -pivot_y);
     }
 
     const QPointF pt(base_x + span.x, baseline_y);
@@ -354,13 +498,17 @@ void drawFeatheredSpan(
         return;
     }
 
+    const bool draw_bloom = (bloom > 0.02 && block_opacity > 0.25 &&
+                             cached_bloom != nullptr && !cached_bloom->pixmap.isNull());
+
     if (p >= 1.0) {
-        if (glow_color.alpha() > 0 && block_opacity > 0.35) {
-            QColor gc = glow_color;
-            gc.setAlphaF(gc.alphaF() * block_opacity);
-            painter->setPen(gc);
-            painter->drawText(pt + QPointF(0.0, 0.6), span.text);
-            painter->drawText(pt + QPointF(0.0, -0.5), span.text);
+        if (draw_bloom) {
+            painter->save();
+            painter->setOpacity(std::clamp(0.85 * bloom * block_opacity, 0.0, 1.0));
+            painter->drawPixmap(
+                QPointF(base_x + span.x - cached_bloom->pad, baseline_y - cached_bloom->ascent - cached_bloom->pad),
+                cached_bloom->pixmap);
+            painter->restore();
         }
         QColor c = sung_color;
         c.setAlphaF(c.alphaF() * block_opacity);
@@ -378,16 +526,16 @@ void drawFeatheredSpan(
     QColor c_unsung = unsung_color;
     c_unsung.setAlphaF(c_unsung.alphaF() * block_opacity);
 
-    if (glow_color.alpha() > 0 && block_opacity > 0.35) {
-        QLinearGradient ggrad(fill_x - 10.0, 0.0, fill_x + 4.0, 0.0);
-        ggrad.setSpread(QGradient::PadSpread);
-        QColor gc = glow_color;
-        gc.setAlphaF(gc.alphaF() * block_opacity);
-        QColor gtrans(gc.red(), gc.green(), gc.blue(), 0);
-        ggrad.setColorAt(0.0, gc);
-        ggrad.setColorAt(1.0, gtrans);
-        painter->setPen(QPen(QBrush(ggrad), 1.0));
-        painter->drawText(pt + QPointF(0.0, 0.6), span.text);
+    if (draw_bloom) {
+        const double bx = base_x + span.x - cached_bloom->pad;
+        const double by = baseline_y - cached_bloom->ascent - cached_bloom->pad;
+        const double bw = (fill_x - (base_x + span.x)) + cached_bloom->pad + 6.0;
+        const double bh = cached_bloom->ascent + cached_bloom->descent + cached_bloom->pad * 2.0;
+        painter->save();
+        painter->setClipRect(QRectF(bx, by, std::max(0.0, bw), bh));
+        painter->setOpacity(std::clamp(0.85 * bloom * block_opacity, 0.0, 1.0));
+        painter->drawPixmap(QPointF(bx, by), cached_bloom->pixmap);
+        painter->restore();
     }
 
     QLinearGradient grad(fill_x - 10.0, 0.0, fill_x + 4.0, 0.0);
@@ -755,6 +903,7 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
         if (lines_.empty()) {
             paintEmptyState(&painter);
@@ -770,12 +919,17 @@ protected:
         // Determine active interlude slot if any
         const InterludeSlot* active_interlude = findActiveInterlude(display_time_);
 
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        const double render_scroll = (std::abs(target_scroll_y_ - scroll_y_) <= 0.35)
+            ? (std::round(scroll_y_ * dpr) / dpr)
+            : scroll_y_;
+
         painter.save();
-        painter.translate(0.0, -scroll_y_);
+        painter.translate(0.0, -render_scroll);
 
         // Viewport culling
-        const double vis_top = scroll_y_ - 60.0;
-        const double vis_bot = scroll_y_ + view_h + 60.0;
+        const double vis_top = render_scroll - 60.0;
+        const double vis_bot = render_scroll + view_h + 60.0;
 
         for (const auto& blk : blocks_) {
             if (blk.y_top + blk.height < vis_top || blk.y_top > vis_bot) continue;
@@ -820,16 +974,7 @@ protected:
             }
 
             painter.save();
-            // Gentle scale bump on plain synced active line
-            if (is_active && !blk.has_word_timing && !is_in_interlude_dim) {
-                const double anchor_x = blk.right_aligned ? content_right : content_left;
-                const double anchor_y = blk.primary_top + (blk.primary_rows.empty() ? 10.0 : blk.primary_rows.front().height * 0.5);
-                painter.translate(anchor_x, anchor_y);
-                painter.scale(1.03, 1.03);
-                painter.translate(-anchor_x, -anchor_y);
-            }
-
-            // 1. Primary lyric line
+            // 1. Primary lyric line (crisp 1.0x scale; long syllables bloom cleanly via cached Gaussian halo)
             paintPrimaryBlock(&painter, blk, content_left, content_right, is_active && !is_in_interlude_dim, dist_opacity);
 
             // 2. Romaji subtitle
@@ -915,22 +1060,26 @@ private:
     void rebuildLayout() {
         blocks_.clear();
         interludes_.clear();
+        bloom_cache_.clear();
+
+        auto configureCrispFont = [](QFont& f, int pixel_size, QFont::Weight weight) {
+            f.setPixelSize(pixel_size);
+            f.setWeight(weight);
+            f.setStyleStrategy(static_cast<QFont::StyleStrategy>(QFont::PreferAntialias | QFont::PreferQuality));
+            f.setHintingPreference(QFont::PreferNoHinting);
+        };
 
         primary_font_ = font();
-        primary_font_.setPixelSize(expanded_ ? 25 : 19);
-        primary_font_.setBold(true);
+        configureCrispFont(primary_font_, expanded_ ? 25 : 19, QFont::Bold);
 
         romaji_font_ = font();
-        romaji_font_.setPixelSize(expanded_ ? 14 : 12);
-        romaji_font_.setWeight(QFont::Medium);
+        configureCrispFont(romaji_font_, expanded_ ? 14 : 12, QFont::Medium);
 
         en_font_ = font();
-        en_font_.setPixelSize(expanded_ ? 14 : 12);
-        en_font_.setWeight(QFont::Normal);
+        configureCrispFont(en_font_, expanded_ ? 14 : 12, QFont::Normal);
 
         th_font_ = font();
-        th_font_.setPixelSize(expanded_ ? 15 : 13);
-        th_font_.setWeight(QFont::Normal);
+        configureCrispFont(th_font_, expanded_ ? 15 : 13, QFont::Normal);
 
         if (lines_.empty()) {
             content_height_ = height();
@@ -1140,30 +1289,40 @@ private:
         if (active_highlight && blk.has_word_timing && !blk.primary_spans.empty()) {
             const QColor unsung(255, 255, 255, 92);
             const QColor sung(255, 255, 255, 255);
-            const QColor glow(255, 255, 255, 42);
-            for (const auto& sp : blk.primary_spans) {
+            const double descent = fm.descent();
+            const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+            for (size_t si = 0; si < blk.primary_spans.size(); ++si) {
+                const auto& sp = blk.primary_spans[si];
                 const auto& row = blk.primary_rows[static_cast<size_t>(sp.row)];
                 const double base_x = blk.right_aligned ? (content_right - row.width) : content_left;
                 const double baseline_y = blk.primary_top + row.y_offset + ascent;
+
+                const CachedBloom* bloom_ptr = nullptr;
+                const double bloom = computeLongSyllableBloom(display_time_, sp.start_sec, sp.end_sec, true, sp.text);
+                if (bloom > 0.02 && opacity > 0.25) {
+                    const uint64_t key = (static_cast<uint64_t>(blk.line_index) << 32) | static_cast<uint32_t>(si);
+                    auto it = bloom_cache_.find(key);
+                    if (it == bloom_cache_.end() || std::abs(it->second.dpr - dpr) > 0.01) {
+                        it = bloom_cache_.insert_or_assign(
+                            key, buildBlurredSpanBloom(sp.text, primary_font_, sp.width, ascent, descent, dpr)).first;
+                    }
+                    bloom_ptr = &it->second;
+                }
+
                 drawFeatheredSpan(
                     painter, primary_font_, sp, base_x, baseline_y, display_time_,
-                    unsung, sung, glow, opacity, true);
+                    unsung, sung, opacity, true, bloom_ptr);
             }
             return;
         }
 
         painter->setFont(primary_font_);
         if (active_highlight) {
-            const QColor glow(255, 255, 255, static_cast<int>(std::llround(36 * opacity)));
             const QColor main_c(255, 255, 255, static_cast<int>(std::llround(255 * opacity)));
+            painter->setPen(main_c);
             for (const auto& row : blk.primary_rows) {
                 const double x = blk.right_aligned ? (content_right - row.width) : content_left;
-                const QPointF pt(x, blk.primary_top + row.y_offset + ascent);
-                painter->setPen(glow);
-                painter->drawText(pt + QPointF(0.0, 0.7), row.text);
-                painter->drawText(pt + QPointF(0.0, -0.5), row.text);
-                painter->setPen(main_c);
-                painter->drawText(pt, row.text);
+                painter->drawText(QPointF(x, blk.primary_top + row.y_offset + ascent), row.text);
             }
         } else {
             const QColor c(255, 255, 255, static_cast<int>(std::llround(230 * opacity)));
@@ -1188,14 +1347,13 @@ private:
         if (active_highlight && blk.has_romaji_word_timing && !blk.romaji_spans.empty()) {
             const QColor unsung(186, 230, 253, 92);
             const QColor sung(186, 230, 253, 224);
-            const QColor glow(125, 211, 252, 26);
             for (const auto& sp : blk.romaji_spans) {
                 const auto& row = blk.romaji_rows[static_cast<size_t>(sp.row)];
                 const double base_x = blk.right_aligned ? (content_right - row.width) : content_left;
                 const double baseline_y = blk.romaji_top + row.y_offset + ascent;
                 drawFeatheredSpan(
                     painter, romaji_font_, sp, base_x, baseline_y, display_time_,
-                    unsung, sung, glow, opacity, false);
+                    unsung, sung, opacity, false);
             }
             return;
         }
@@ -1318,6 +1476,7 @@ private:
     std::vector<LyricLine> lines_;
     std::vector<LaidOutBlock> blocks_;
     std::vector<InterludeSlot> interludes_;
+    mutable std::unordered_map<uint64_t, CachedBloom> bloom_cache_;
 
     QFont primary_font_;
     QFont romaji_font_;
