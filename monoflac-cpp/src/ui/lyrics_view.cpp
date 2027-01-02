@@ -336,10 +336,10 @@ double computeLongSyllableBloom(
     const double t = std::clamp((dur - 0.70) / (1.45 - 0.70), 0.0, 1.0);
     const double emphasis = t * t * (3.0 - 2.0 * t);
     if (p < 1.0) {
-        return emphasis * std::pow(std::sin(p * kPi), 0.75);
+        return emphasis * std::pow(p, 0.45) * std::pow(std::sin(p * kPi), 0.75);
     }
     const double after = std::clamp(1.0 - (display_time - end_sec) / 0.35, 0.0, 1.0);
-    return emphasis * 0.45 * after * after;
+    return emphasis * 0.40 * after * after;
 }
 
 struct CachedBloom {
@@ -360,7 +360,7 @@ CachedBloom buildBlurredSpanBloom(
     double descent,
     qreal dpr) {
     CachedBloom out;
-    constexpr double kPad = 12.0;
+    constexpr double kPad = 22.0;
     out.pad = kPad;
     out.ascent = ascent;
     out.descent = descent;
@@ -384,7 +384,7 @@ CachedBloom buildBlurredSpanBloom(
     // 3-pass separable box blur on alpha channel (O(W*H), premultiplied pure white RGB=A).
     const int w = img.width();
     const int h = img.height();
-    const int r = std::clamp(static_cast<int>(std::llround(3.0 * out.dpr)), 2, 10);
+    const int r = std::clamp(static_cast<int>(std::llround(4.5 * out.dpr)), 3, 14);
     std::vector<uint8_t> a0(static_cast<size_t>(w * h), 0);
     std::vector<uint8_t> a1(static_cast<size_t>(w * h), 0);
 
@@ -504,7 +504,7 @@ void drawFeatheredSpan(
     if (p >= 1.0) {
         if (draw_bloom) {
             painter->save();
-            painter->setOpacity(std::clamp(0.85 * bloom * block_opacity, 0.0, 1.0));
+            painter->setOpacity(std::clamp(0.46 * bloom * block_opacity, 0.0, 1.0));
             painter->drawPixmap(
                 QPointF(base_x + span.x - cached_bloom->pad, baseline_y - cached_bloom->ascent - cached_bloom->pad),
                 cached_bloom->pixmap);
@@ -529,11 +529,8 @@ void drawFeatheredSpan(
     if (draw_bloom) {
         const double bx = base_x + span.x - cached_bloom->pad;
         const double by = baseline_y - cached_bloom->ascent - cached_bloom->pad;
-        const double bw = (fill_x - (base_x + span.x)) + cached_bloom->pad + 6.0;
-        const double bh = cached_bloom->ascent + cached_bloom->descent + cached_bloom->pad * 2.0;
         painter->save();
-        painter->setClipRect(QRectF(bx, by, std::max(0.0, bw), bh));
-        painter->setOpacity(std::clamp(0.85 * bloom * block_opacity, 0.0, 1.0));
+        painter->setOpacity(std::clamp(0.46 * bloom * block_opacity, 0.0, 1.0));
         painter->drawPixmap(QPointF(bx, by), cached_bloom->pixmap);
         painter->restore();
     }
